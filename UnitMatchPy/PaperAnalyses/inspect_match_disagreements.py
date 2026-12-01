@@ -361,27 +361,53 @@ def plot_overview(pairs, within_same, counts, info_a, info_b, models, sessions, 
         ax.legend(fontsize=8)
         ax.set_title(f"{name}: depth offset of the matched pairs\n(true matches should sit at 0)")
 
-    # 6-9. functional scores per category, with references
-    func = [("ISI_correlations", "ISI correlation"),
-            (model_col(pairs, A, MODEL_SCORES["refpop corr"]), f"ref. pop. correlation ({A})"),
-            (model_col(pairs, A, MODEL_SCORES["natim corr"]), f"nat. image correlation ({A})"),
-            ("FR_diff", "firing-rate difference")]
-    func = [(c, label) for c, label in func if c and c in pairs.columns and pairs[c].notna().any()][:3]
-    for ax, (col, label) in zip(axes[2], func):
-        groups = [("same unit\n(within session)", within_same.get(col, pd.Series(dtype=float)))]
-        groups += [(c, pairs.loc[pairs.cat == c, col]) for c in shown] + [("neither", neither[col])]
-        data = [g.dropna().to_numpy() for _, g in groups]
-        names = [n for n, _ in groups]
-        ok = [i for i, d in enumerate(data) if len(d)]
-        bp = ax.boxplot([data[i] for i in ok], tick_labels=[f"{names[i]}\n(n={len(data[i])})" for i in ok],
-                        showfliers=False, patch_artist=True, widths=0.6)
-        for patch, i in zip(bp["boxes"], ok):
-            patch.set_facecolor(CAT_COLOURS.get(names[i], "white"))
-            patch.set_alpha(0.6)
-        for j, i in enumerate(ok):
-            d = data[i] if len(data[i]) <= 400 else np.random.default_rng(0).choice(data[i], 400, replace=False)
-            ax.scatter(np.full(len(d), j + 1) + np.random.default_rng(j).uniform(-0.15, 0.15, len(d)), d,
-                       s=3, c="k", alpha=0.4, rasterized=True)
+    # 6-9. functional scores per category, with references. Scores that depend on
+    # the model (the reference population is built from that model's own matches)
+    # are shown for each model from its own column: left box A, right (hatched) box B.
+    def per_model(names):
+        cols = [(model_col(pairs, m, names), tag) for m, tag in ((A, "A"), (B, "B"))]
+        return [(c, tag) for c, tag in cols if c]
+
+    func = [([("ISI_correlations", None)], "ISI correlation"),
+            (per_model(MODEL_SCORES["refpop corr"]), "ref. pop. correlation, each model's own"),
+            (per_model(MODEL_SCORES["natim corr"]), "nat. image correlation, each model's own"),
+            ([("FR_diff", None)], "firing-rate difference")]
+    func = [([(c, t) for c, t in cols if c in pairs.columns and pairs[c].notna().any()], label)
+            for cols, label in func]
+    func = [(cols, label) for cols, label in func if cols][:3]
+    group_names = ["same unit\n(within session)"] + list(shown) + ["neither"]
+    for ax, (cols, label) in zip(axes[2], func):
+        width = 0.6 / len(cols)
+        ticks, ticklabels = [], []
+        for g, name in enumerate(group_names):
+            for k, (col, tag) in enumerate(cols):
+                if name == "neither":
+                    v = neither[col]
+                elif name.startswith("same unit"):
+                    v = within_same.get(col, pd.Series(dtype=float))
+                else:
+                    v = pairs.loc[pairs.cat == name, col]
+                d = v.dropna().to_numpy()
+                if not len(d):
+                    continue
+                x = g + 1 + (k - (len(cols) - 1) / 2) * width
+                bp = ax.boxplot([d], positions=[x], widths=width * 0.9, showfliers=False, patch_artist=True)
+                bp["boxes"][0].set_facecolor(CAT_COLOURS.get(name, "white"))
+                bp["boxes"][0].set_alpha(0.6)
+                if tag == "B":
+                    bp["boxes"][0].set_hatch("///")
+                pts = d if len(d) <= 400 else np.random.default_rng(0).choice(d, 400, replace=False)
+                ax.scatter(x + np.random.default_rng(g * 10 + k).uniform(-width / 4, width / 4, len(pts)), pts,
+                           s=3, c="k", alpha=0.4, rasterized=True)
+            n = int(neither.shape[0]) if name == "neither" else (
+                len(within_same) if name.startswith("same unit") else int((pairs.cat == name).sum()))
+            ticks.append(g + 1)
+            ticklabels.append(f"{name}\n(n={n})")
+        ax.set_xticks(ticks)
+        ax.set_xticklabels(ticklabels)
+        ax.set_xlim(0.4, len(group_names) + 0.6)
+        if len(cols) > 1:
+            label += "\nleft = A, right (hatched) = B"
         ax.set_title(label)
         ax.tick_params(axis="x", labelsize=8)
     for ax in axes[2][len(func):]:
