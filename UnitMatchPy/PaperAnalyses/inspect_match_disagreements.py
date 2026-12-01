@@ -42,6 +42,7 @@ import pandas as pd
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, _HERE)
+sys.path.insert(0, os.path.dirname(_HERE))
 
 import pipeline_config as cfg
 
@@ -169,12 +170,42 @@ class ModelInfo:
 
 
 class SessionData:
-    """Raw waveforms, channel positions and spike times of the merged sessions (cached)."""
+    """Raw waveforms, channel positions, uncorrected centroids and spike times of the merged sessions (cached)."""
 
-    def __init__(self, ks_dirs, snippet_dir):
+    def __init__(self, ks_dirs, snippet_dir, param):
         self.ks_dirs = ks_dirs
         self.snippet_dir = snippet_dir
+        self.param = param
         self._wave, self._chan, self._spikes = {}, {}, {}
+        self._pipeline_chan, self._raw_centroid = {}, {}
+
+    def raw_centroid(self, recses, unit_id):
+        """
+        Centroid (3,) before drift correction, computed as the pipeline does
+        (ov.extract_parameters on the raw waveform; matches the saved
+        centroids of the first session, which drift correction never moves).
+        """
+        key = (recses, unit_id)
+        if key not in self._raw_centroid:
+            import copy
+
+            import UnitMatchPy.overlord as ov
+            import UnitMatchPy.utils as util
+
+            w = self.waveform(recses, unit_id)
+            if w is None:
+                self._raw_centroid[key] = np.full(3, np.nan)
+                return self._raw_centroid[key]
+            if recses not in self._pipeline_chan:
+                self._pipeline_chan[recses] = util.paths_from_KS([self.ks_dir(recses)])[2]
+            p = copy.deepcopy(self.param)
+            p["n_units"] = 2  # the unit twice: avoids single-unit squeeze edge cases
+            ids = np.array([unit_id, unit_id])
+            clus = {"session_id": np.zeros(2, int), "good_units": [ids.reshape(-1, 1)],
+                    "original_ids": ids, "session_switch": np.array([0, 2])}
+            props = ov.extract_parameters(np.stack([w, w]), self._pipeline_chan[recses], clus, p)
+            self._raw_centroid[key] = props["avg_centroid"][:, 0, :].mean(axis=1)
+        return self._raw_centroid[key]
 
     def ks_dir(self, recses):
         return self.ks_dirs[recses - 1]
@@ -370,35 +401,94 @@ def _peak_channel(w):
     return int(np.argmax(np.ptp(mean, axis=0)))
 
 
-def draw_pair(fig, axes, row, sd, models, sessions, cat_label):
-    """Fill the pair panels: probe layout, peak channel, DNN snippets, ISI, depths, score table."""
-    A, B = models
-    s1, s2 = sessions
+class PairContext:
+    """Everything draw_pair needs besides the row."""
+
+    def __init__(self, sd, info_a, info_b, models, sessions):
+        self.sd, self.info_a, self.info_b = sd, info_a, info_b
+        self.models, self.sessions = models, sessions
+
+    def shift(self, info, recses, unit_id):
+        """(3,) shift a model's drift correction applied to this unit (corrected - uncorrected centroid)."""
+        i = info.gidx(recses, unit_id)
+        if i is None:
+            return np.full(3, np.nan)
+        return info.centroid[:, i] - self.sd.raw_centroid(recses, unit_id)
+
+
+def _resample_onto(w, pos, targets, delta):
+    """
+    w (time, channels) sampled at pos (channels, 2: x, depth); returns it at
+    targets (k, 2) after shifting the unit by delta (dx, ddepth), i.e. read at
+    targets - delta: linear interpolation along depth within the nearest
+    electrode column. NaN where that falls off the probe.
+    """
+    out = np.full((w.shape[0], len(targets)), np.nan)
+    cols = np.unique(pos[:, 0])
+    for k, (x, y) in enumerate(np.asarray(targets) - np.asarray(delta)):
+        col = cols[np.argmin(np.abs(cols - x))]
+        if abs(col - x) > 20:
+            continue
+        chans = np.flatnonzero(pos[:, 0] == col)
+        chans = chans[np.argsort(pos[chans, 1])]
+        ys = pos[chans, 1]
+        if y < ys[0] or y > ys[-1]:
+            continue
+        j = min(np.searchsorted(ys, y), len(ys) - 1)
+        if ys[j] == y or j == 0:
+            out[:, k] = w[:, chans[j]]
+        else:
+            f = (y - ys[j - 1]) / (ys[j] - ys[j - 1])
+            out[:, k] = (1 - f) * w[:, chans[j - 1]] + f * w[:, chans[j]]
+    return out
+
+
+def _draw_layout(ax, w1, w2, pos1, pos2, delta, title):
+    """Unit 1 (black) at its channels, unit 2 (red) moved by delta (dx, ddepth) onto unit 1's channel grid."""
+    m1, m2 = np.nanmean(w1, 2), np.nanmean(w2, 2)
+    pk1, pk2 = _peak_channel(w1), _peak_channel(w2)
+    peak2 = pos2[pk2] + delta
+    near = np.flatnonzero((np.hypot(*(pos1 - pos1[pk1]).T) <= WAVE_RADIUS_UM)
+                          | (np.hypot(*(pos1 - peak2).T) <= WAVE_RADIUS_UM))
+    w2_moved = _resample_onto(m2, pos2, pos1[near], delta)
+    amp = max(np.ptp(m1), np.ptp(m2))
+    t = np.linspace(0, 12, m1.shape[0])  # µm of x per waveform
+    for k, ch in enumerate(near):
+        x0, y0 = pos1[ch]
+        ax.plot(x0 + t, y0 + m1[:, ch] / amp * 18, color="k", lw=0.7)
+        if np.isfinite(w2_moved[:, k]).all():
+            ax.plot(x0 + t, y0 + w2_moved[:, k] / amp * 18, color="#E41A1C", lw=0.7)
+    ax.plot(*pos1[pk1], "k^", ms=5)
+    ax.plot(*peak2, "v", color="#E41A1C", ms=5)
+    ax.set_title(title, fontsize=8)
+    ax.set_xlabel("x (µm)")
+
+
+def draw_pair(fig, axes, row, ctx, cat_label):
+    """Fill the pair panels: probe layouts after A's and B's drift correction, peak channel, DNN snippets, ISI, depths, scores."""
+    A, B = ctx.models
+    s1, s2 = ctx.sessions
+    sd = ctx.sd
     u1, u2 = int(row.ID1), int(row.ID2)
     for ax in axes.values():
         ax.clear()
 
     w1, w2 = sd.waveform(s1, u1), sd.waveform(s2, u2)
     pos1, pos2 = sd.channels(s1), sd.channels(s2)
-    ax = axes["layout"]
+    raw1, raw2 = sd.raw_centroid(s1, u1), sd.raw_centroid(s2, u2)
     if w1 is not None and w2 is not None:
-        pk = _peak_channel(w1)
-        near = np.flatnonzero(np.hypot(*(pos1 - pos1[pk]).T) <= WAVE_RADIUS_UM)
-        pk2 = _peak_channel(w2)
-        near = np.union1d(near, np.flatnonzero(np.hypot(*(pos2 - pos2[pk2]).T) <= WAVE_RADIUS_UM))
-        amp = max(np.ptp(np.nanmean(w1, 2)), np.ptp(np.nanmean(w2, 2)))
-        t = np.linspace(0, 12, w1.shape[0])  # µm of x per waveform
-        for ch in near:
-            x0, y0 = pos1[ch]
-            for w, colr in ((w1, "k"), (w2, "#E41A1C")):
-                ax.plot(x0 + t, y0 + np.nanmean(w[:, ch, :], 1) / amp * 18, color=colr, lw=0.7)
-        ax.plot(*pos1[pk], "k^", ms=5)
-        ax.plot(*pos2[pk2], "v", color="#E41A1C", ms=5)
-        ax.set_title(f"raw waveforms on the probe (black = {s1}/{u1}, colour = {s2}/{u2})\n"
-                     f"peak channel depth {pos1[pk][1]:.0f} vs {pos2[pk2][1]:.0f} µm (no drift correction)",
-                     fontsize=8)
-        ax.set_xlabel("x (µm)")
-        ax.set_ylabel("depth (µm)")
+        for key, tag, info, name in (("layoutA", "A", ctx.info_a, A), ("layoutB", "B", ctx.info_b, B)):
+            # unit 2 relative to unit 1 after this model's correction: its shift minus unit 1's
+            delta3 = ctx.shift(info, s2, u2) - ctx.shift(info, s1, u1)
+            delta = np.nan_to_num(delta3[1:])  # (dx, ddepth)
+            _draw_layout(axes[key], w1, w2, pos1, pos2, delta,
+                         f"after {tag} = {name}'s drift correction\n"
+                         f"black {s1}/{u1}, red {s2}/{u2} moved {delta[1]:+.0f} µm"
+                         f" (centroids {row[f'dz_{tag}']:+.0f} µm apart)")
+        axes["layoutA"].set_ylabel("depth (µm, session %d frame)" % s1)
+        lims = np.array([axes[k].get_ylim() for k in ("layoutA", "layoutB")])
+        for k in ("layoutA", "layoutB"):
+            axes[k].set_ylim(lims[:, 0].min(), lims[:, 1].max())
 
         ax = axes["peak"]
         tt = np.arange(w1.shape[0]) / SAMPLE_RATE * 1000
@@ -410,6 +500,7 @@ def draw_pair(fig, axes, row, sd, models, sessions, cat_label):
         ax.set_title("each unit at its own peak channel (both CV halves)", fontsize=8)
         ax.legend(fontsize=6)
     else:
+        ax = axes["layoutA"]
         ax.text(0.5, 0.5, "raw waveform file missing", ha="center", transform=ax.transAxes)
 
     for key, s, u in (("snip1", s1, u1), ("snip2", s2, u2)):
@@ -441,14 +532,15 @@ def draw_pair(fig, axes, row, sd, models, sessions, cat_label):
     ax.legend(fontsize=6)
 
     ax = axes["depth"]
-    for x, tag, name in ((0, "A", A), (1, "B", B)):
-        d1, d2 = row[f"depth1_{tag}"], row[f"depth2_{tag}"]
+    depths = [("uncorrected", raw1[DEPTH], raw2[DEPTH])]
+    depths += [(f"after {tag}", row[f"depth1_{tag}"], row[f"depth2_{tag}"]) for tag in ("A", "B")]
+    for x, (_, d1, d2) in enumerate(depths):
         ax.plot([x - 0.1, x + 0.1], [d1, d2], "o-", color="k")
         ax.text(x + 0.15, (d1 + d2) / 2, f"Δ {d2 - d1:+.0f} µm", fontsize=8, va="center")
-    ax.set_xticks([0, 1])
-    ax.set_xticklabels([f"{A}", f"{B}"], fontsize=7)
-    ax.set_xlim(-0.5, 1.8)
-    ax.set_ylabel("depth after drift correction (µm)")
+    ax.set_xticks(range(len(depths)))
+    ax.set_xticklabels([n for n, _, _ in depths], fontsize=7)
+    ax.set_xlim(-0.5, len(depths) - 0.2)
+    ax.set_ylabel("centroid depth (µm)")
     ax.set_title("unit 1 (left dot) → unit 2 (right dot)", fontsize=8)
 
     ax = axes["table"]
@@ -468,6 +560,7 @@ def draw_pair(fig, axes, row, sd, models, sessions, cat_label):
     if pa in row.index:
         lines.append(f"{'P(match) reverse':18s}{row[pa]:>8.3f}{row[pb]:>8.3f}")
     lines.append(f"{'depth Δ (um)':18s}{row.dz_A:>8.0f}{row.dz_B:>8.0f}")
+    lines.append(f"{'  uncorrected':18s}{raw2[DEPTH] - raw1[DEPTH]:>8.0f}")
     lines.append("")
     for c in ("ISI_correlations", "FR_diff", "ISI_CV_diff"):
         if c in row.index and pd.notna(row[c]):
@@ -476,21 +569,23 @@ def draw_pair(fig, axes, row, sd, models, sessions, cat_label):
 
 
 def make_pair_axes(fig, left=0.0):
-    gs = fig.add_gridspec(2, 4, left=left + 0.04, right=0.98, top=0.93, bottom=0.07, wspace=0.35, hspace=0.35)
+    gs = fig.add_gridspec(2, 5, left=left + 0.04, right=0.98, top=0.92, bottom=0.07, wspace=0.4, hspace=0.35)
     return {
-        "layout": fig.add_subplot(gs[:, 0]),
-        "peak": fig.add_subplot(gs[0, 1]),
-        "snip1": fig.add_subplot(gs[0, 2]),
-        "snip2": fig.add_subplot(gs[0, 3]),
-        "isi": fig.add_subplot(gs[1, 1]),
-        "depth": fig.add_subplot(gs[1, 2]),
-        "table": fig.add_subplot(gs[1, 3]),
+        "layoutA": fig.add_subplot(gs[:, 0]),
+        "layoutB": fig.add_subplot(gs[:, 1]),
+        "peak": fig.add_subplot(gs[0, 2]),
+        "snip1": fig.add_subplot(gs[0, 3]),
+        "snip2": fig.add_subplot(gs[0, 4]),
+        "isi": fig.add_subplot(gs[1, 2]),
+        "depth": fig.add_subplot(gs[1, 3]),
+        "table": fig.add_subplot(gs[1, 4]),
     }
 
 
-def export_pairs(pairs, sd, models, sessions, out_dir, n):
+def export_pairs(pairs, ctx, out_dir, n):
     import matplotlib.pyplot as plt
 
+    sessions = ctx.sessions
     for cat in CATEGORIES:
         sub = pairs[pairs.cat == cat].head(n)
         if sub.empty:
@@ -498,10 +593,10 @@ def export_pairs(pairs, sd, models, sessions, out_dir, n):
         d = os.path.join(out_dir, "pairs", cat)
         os.makedirs(d, exist_ok=True)
         for i, (_, row) in enumerate(sub.iterrows()):
-            fig = plt.figure(figsize=(17, 8))
+            fig = plt.figure(figsize=(21, 9))
             axes = make_pair_axes(fig)
             label = f"{cat} {i + 1}/{(pairs.cat == cat).sum()}"
-            draw_pair(fig, axes, row, sd, models, sessions, label)
+            draw_pair(fig, axes, row, ctx, label)
             fig.suptitle(label)
             fig.savefig(os.path.join(d, f"{i + 1:03d}_s{sessions[0]}u{int(row.ID1)}_s{sessions[1]}u{int(row.ID2)}.png"), dpi=110)
             plt.close(fig)
@@ -511,11 +606,12 @@ def export_pairs(pairs, sd, models, sessions, out_dir, n):
 # ── browser ──────────────────────────────────────────────────────────────────
 
 
-def run_browser(pairs, sd, models, sessions, out_dir):
+def run_browser(pairs, ctx, out_dir):
     import matplotlib.pyplot as plt
     from matplotlib.widgets import Button, RadioButtons
 
-    A, B = models
+    A, B = ctx.models
+    sessions = ctx.sessions
     cats = [c for c in CATEGORIES if (pairs.cat == c).any()]
     if not cats:
         print("No pairs matched by either model; nothing to browse.")
@@ -523,8 +619,8 @@ def run_browser(pairs, sd, models, sessions, out_dir):
     by_cat = {c: pairs[pairs.cat == c].reset_index(drop=True) for c in cats}
     state = {"cat": cats[0], "i": 0}
 
-    fig = plt.figure(figsize=(18, 9))
-    axes = make_pair_axes(fig, left=0.1)
+    fig = plt.figure(figsize=(21, 9.5))
+    axes = make_pair_axes(fig, left=0.09)
     radio_ax = fig.add_axes([0.005, 0.6, 0.085, 0.2])
     radio = RadioButtons(radio_ax, [f"{c} ({len(by_cat[c])})" for c in cats])
     prev_b = Button(fig.add_axes([0.005, 0.5, 0.04, 0.05]), "◀ prev")
@@ -536,7 +632,7 @@ def run_browser(pairs, sd, models, sessions, out_dir):
         sub = by_cat[state["cat"]]
         state["i"] %= len(sub)
         label = f"{state['cat']}  pair {state['i'] + 1}/{len(sub)}"
-        draw_pair(fig, axes, sub.iloc[state["i"]], sd, models, sessions, label)
+        draw_pair(fig, axes, sub.iloc[state["i"]], ctx, label)
         fig.suptitle(f"{label}   (A = {A}, B = {B})")
         fig.canvas.draw_idle()
 
@@ -614,7 +710,9 @@ def main():
     loc_dir = os.path.join(cfg.ANALYSIS_OUTPUT, args.mouse, args.probe, args.loc)
     info_a, info_b = ModelInfo(os.path.join(loc_dir, models[0])), ModelInfo(os.path.join(loc_dir, models[1]))
     sd = SessionData(info_a.param["KS_dirs"],
-                     os.path.join(loc_dir, models[0], "tmp_waveforms", "processed_waveforms"))
+                     os.path.join(loc_dir, models[0], "tmp_waveforms", "processed_waveforms"),
+                     info_a.param)
+    ctx = PairContext(sd, info_a, info_b, models, sessions)
 
     rows = load_rows(db, table, sessions, models, group_models, args.cache)
     counts = load_location_counts(db, table, models, group_models, args.cache, args.match_def)
@@ -632,9 +730,9 @@ def main():
     plot_overview(pairs, same, counts, info_a, info_b, models, sessions, title,
                   os.path.join(out_dir, "overview.png"))
     if args.export:
-        export_pairs(pairs, sd, models, sessions, out_dir, args.export)
+        export_pairs(pairs, ctx, out_dir, args.export)
     if not args.no_gui:
-        run_browser(pairs, sd, models, sessions, out_dir)
+        run_browser(pairs, ctx, out_dir)
 
 
 if __name__ == "__main__":

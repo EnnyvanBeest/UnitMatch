@@ -97,6 +97,9 @@ MODEL_GROUPS = {
     # max_dist 100 um is the default: DeepUnitMatch / UMPy are its results
     "maxdist_DUM": ["DeepUnitMatch", *[f"DUM_maxdist={d}" for d in ("20", "50", "inf")]],
     "maxdist_UMPy": ["DeepUnitMatch", "UMPy", *[f"UMPy_maxdist={d}" for d in ("20", "50", "inf")]],
+    # max_dist 200 um, added later: its own group so the two databases above
+    # (50-90 GB) don't have to be rebuilt
+    "maxdist_200": ["DeepUnitMatch", "UMPy", "DUM_maxdist=200", "UMPy_maxdist=200"],
     # mouse-count cross-validation (the 18-mouse point is DeepUnitMatch)
     "xval_1": ["DeepUnitMatch", *[f"xval_m1_{r}" for r in (1, 2, 3)]],
     "xval_3-6": ["DeepUnitMatch", *[f"xval_m{k}_{r}" for k in (3, 6) for r in (1, 2, 3)]],

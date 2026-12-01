@@ -29,7 +29,7 @@
 # the sweep by *capping* it rather than coupling it 1:1 to max_dist: at each
 # sweep point neighbour_dist = min(default neighbour_dist, max_dist) -- so it
 # only ever shrinks (max_dist=20) and otherwise stays at its sensible default
-# (max_dist=50/100/inf), rather than growing past the point where it would be
+# (max_dist=50/100/200/inf), rather than growing past the point where it would be
 # diluted by mostly-obvious non-matches.
 #
 # Each such folder sits alongside the DeepUnitMatch/ and UMPy/ subfolders that
@@ -63,7 +63,7 @@ from DeepUnitMatch.testing import test
 # The default max_dist (100 um, default_params) is not rerun: its results are
 # DeepUnitMatch/ and UMPy/ (pipeline_config.MODEL_GROUPS["maxdist_DUM"] / ["maxdist_UMPy"]).
 DEFAULT_MAX_DIST = default_params.get_default_param()["max_dist"]
-MAX_DIST_VALUES = [d for d in (20, 50, 100, float("inf")) if d != DEFAULT_MAX_DIST]
+MAX_DIST_VALUES = [d for d in (20, 50, 100, 200, float("inf")) if d != DEFAULT_MAX_DIST]
 DEFAULT_NEIGHBOUR_DIST = default_params.get_default_param()["neighbour_dist"]
 
 # See batch_lock.sentinel_is_fresh() / run_deepunitmatch_batch_onMerged.py's
