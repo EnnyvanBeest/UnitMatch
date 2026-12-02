@@ -280,14 +280,14 @@ def save_final_results(results_accumulator, results_dir, save_names=None):
         temp_path = os.path.join(results_dir, f"{save_name}_results_temp.csv")
         final_path = os.path.join(results_dir, f"{save_name}_results.csv")
 
-        df_new = pd.concat(results_accumulator[col_name], ignore_index=True)
-
+        # The accumulator holds every location; the temp file is only a snapshot
+        # of part of it (written every 20 locations in case of a crash). It used
+        # to be concatenated with the accumulator here, so every location in the
+        # snapshot was written twice: drop_duplicates() missed the copies because
+        # reading the temp CSV back changes dtypes (probe/loc as int, not str).
+        df_final = pd.concat(results_accumulator[col_name], ignore_index=True)
         if os.path.exists(temp_path):
-            df_temp = pd.read_csv(temp_path)
-            df_final = pd.concat([df_temp, df_new], ignore_index=True)
-            os.remove(temp_path)  # Clean up temp file
-        else:
-            df_final = df_new
+            os.remove(temp_path)
 
         df_final.drop_duplicates(inplace=True)
         df_final = df_final.reset_index(drop=True)
