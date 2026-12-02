@@ -91,6 +91,11 @@ MODEL_GROUPS = {
     "pipelines_DUM": ["DeepUnitMatch","DUM_legacy",
                   "DUM_pairCandidates", "DUM_pairBayes", "DUM_pairCandidates_pairBayes", "DUM_weights1to1"],
     "pipelines_DUM2": ["DeepUnitMatch","DUM_pairCandidates_pairBayes_pairPrior", "DUM_pairCandidates_pairBayes_pairPrior_bothDirections"],
+    # drift candidates without the centroid distance (first pass only): DNN
+    # similarity for DUM, UMPy's five waveform metrics for UMPy; with the
+    # pairCandidates variants, which also fix the large-jump drift failures
+    "pipelines_similarityDrift": ["DeepUnitMatch", "UMPy", "DUM_pairCandidates", "DUM_similarityDrift",
+                                  "UMPy_pairCandidates", "UMPy_similarityDrift"],
     "pipelines_UMPy": ["DeepUnitMatch", "UMPy",
                   "UMPy_pairCandidates", "UMPy_pairBayes", "UMPy_pairCandidates_pairBayes", "UMPy_weights1to1"],
     "pipelines_UMPy2": ["DeepUnitMatch","UMPy_pairCandidates_pairBayes_pairPrior", "UMPy_pairCandidates_pairBayes_pairPrior_bothDirections"],

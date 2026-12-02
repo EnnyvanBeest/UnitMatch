@@ -37,6 +37,14 @@
 # similarity), with the same unit positions for the distance filter; 1:1 =
 # each waveform metric weighted 0.2, so together they count as much as the
 # distance (DUM's 5:1 mirrors UMPy's five metrics against one distance).
+# F. drift candidates from the DNN similarity alone (_similarityDrift): the
+# first pass, which selects the candidate pairs for drift correction, uses
+# only the similarity instead of 5:1 similarity:distance; everything else is
+# the unified pipeline. The distance term favours "no drift", so ~90 um jumps
+# between sessions were corrected wrongly (e.g. AL032/19011111882/2, sessions
+# 3->4). UMPy's counterpart (UMPy_similarityDrift): its total score without
+# the centroid distance (its five waveform metrics, as for UMPy_pairCandidates).
+#
 # Every run also writes candidate_pairs.json (number of candidate pairs: how
 # stringent each selection is).
 #
@@ -79,12 +87,14 @@ CONDITIONS = {
     "DUM_weights1to1": ("DUM", dict(score_weights={"similarity": 1, "centroid_dist": 1})),
     "DUM_pairCandidates_pairBayes_pairPrior": ("DUM", PAIR_PRIOR),
     "DUM_pairCandidates_pairBayes_pairPrior_bothDirections": ("DUM", dict(PAIR_PRIOR, final_rule="bothDirections")),
+    "DUM_similarityDrift": ("DUM", dict(drift_to_use=["similarity"])),
     "UMPy_pairCandidates": ("UMPy", dict(candidates="pair")),
     "UMPy_pairBayes": ("UMPy", dict(bayes="pair")),
     "UMPy_pairCandidates_pairBayes": ("UMPy", dict(candidates="pair", bayes="pair")),
     "UMPy_weights1to1": ("UMPy", dict(score_weights=UMPY_WEIGHTS_1TO1)),
     "UMPy_pairCandidates_pairBayes_pairPrior": ("UMPy", PAIR_PRIOR),
     "UMPy_pairCandidates_pairBayes_pairPrior_bothDirections": ("UMPy", dict(PAIR_PRIOR, final_rule="bothDirections")),
+    "UMPy_similarityDrift": ("UMPy", dict(drift_to_use=[s for s in base_batch.UMPY_SCORES if s != "centroid_dist"])),
 }
 
 

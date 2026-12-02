@@ -74,6 +74,7 @@ def extract_metric_scores(
     niter=2,
     to_use=None,
     extra_scores=None,
+    drift_to_use=None,
 ):
     """
     This function runs all of the metric calculations and drift correction to calculate the probability
@@ -102,6 +103,13 @@ def extract_metric_scores(
         sole driver of total_score/candidate_pairs/drift-correction/the Bayes
         predictors -- see run_umpy_core's model parameter in
         run_deepunitmatch_batch_onMerged.py for an example.
+    drift_to_use : list, optional
+        Scores that select the candidate pairs for drift correction (the
+        passes before the last), e.g. ["similarity"] to estimate the drift
+        from waveform similarity alone, without the centroid distance, which
+        favours "no drift" when units jumped further than the distance score
+        allows. The final pass still uses to_use. Default None: the same
+        scores as the final pass.
 
     Returns
     -------
@@ -162,6 +170,13 @@ def extract_metric_scores(
         }
         if extra_scores:
             scores_to_include.update(extra_scores)
+        if drift_to_use is not None and i < niter - 1:
+            missing = [key for key in drift_to_use if key not in scores_to_include]
+            if missing:
+                raise ValueError(f"drift_to_use: unknown score(s) {missing}")
+            drift_score, _ = mf.get_total_score(
+                {key: scores_to_include[key] for key in drift_to_use}, param
+            )
         if to_use is not None:
             to_exclude = [key for key in scores_to_include if key not in to_use]
             for key in to_exclude:
@@ -171,9 +186,11 @@ def extract_metric_scores(
 
         # Initial thresholding
         if i < niter - 1:
+            # score that selects the drift-correction candidates
+            first_score = total_score if drift_to_use is None else drift_score
             # get the threshold for a match (same/different-unit crossing within sessions)
             thrs_opt = mf.get_threshold(
-                total_score, within_session, euclid_dist, param, is_first_pass=False
+                first_score, within_session, euclid_dist, param, is_first_pass=False
             )
             # Before drift correction across-session scores are lower, by an
             # amount that differs per pair of sessions: shift each session
@@ -182,7 +199,7 @@ def extract_metric_scores(
             # pairs that drive drift correction; the final pass below uses the
             # unshifted total score of the drift-corrected waveforms.
             aligned_score, _ = mf.align_session_pairs(
-                total_score, session_switch, euclid_dist, thrs_opt, param
+                first_score, session_switch, euclid_dist, thrs_opt, param
             )
 
             param["n_expected_matches"] = int(
