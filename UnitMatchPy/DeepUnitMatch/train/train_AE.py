@@ -9,10 +9,17 @@ from torch.utils.tensorboard import SummaryWriter
 from pathlib import Path
 import subprocess
 
-from utils import metric
-from utils.AE_npdataset import AE_NeuropixelsDataset_cortexlab
-from utils.losses import AELoss
-from utils.mymodel import *
+import sys
+
+# Paper scripts also import this module as `train.train_AE` with only DeepUnitMatch/ on
+# the path; make the DeepUnitMatch package itself importable in that case.
+if not (__package__ or "").startswith("DeepUnitMatch"):
+    sys.path.append(str(Path(__file__).resolve().parents[2]))
+
+from DeepUnitMatch.utils import metric
+from DeepUnitMatch.utils.AE_npdataset import AE_NeuropixelsDataset_cortexlab
+from DeepUnitMatch.utils.losses import AELoss
+from DeepUnitMatch.utils.mymodel import *
 
 
 logger = logging.getLogger(__name__)

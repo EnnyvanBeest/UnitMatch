@@ -212,6 +212,86 @@ def load_acg_cache(cache_path="acg_cache.pkl"):
         return None
 
 
+# ── appearance ──────────────────────────────────────────────────────────────
+BG_COLOR = "#33393b"
+PLOT_COLOR = "#2d2d2d"
+UNIT_A_COLOR = "#4cd97b"  # green
+UNIT_B_COLOR = "#4aa8ff"  # blue
+ALL_SCORES_COLOR = "#ffb454"  # orange
+MATCHED_SCORES_COLOR = "#ff6ec7"  # magenta
+SCORE_NAMES = {
+    "amp_score": "Amplitude",
+    "spatial_decay_score": "Spatial decay",
+    "centroid_overlord_score": "Centroid overlord",
+    "centroid_dist": "Centroid distance",
+    "waveform_score": "Waveform",
+    "trajectory_score": "Trajectory",
+    "similarity": "DNN similarity",
+}
+
+
+def new_figure(constrained=True):
+    """A figure that is resized with the panel it is shown in."""
+    fig = Figure(dpi=100, layout="constrained" if constrained else "none")
+    fig.patch.set_facecolor(BG_COLOR)
+    return fig
+
+
+def make_panel(parent, row, column, row_weight=1, column_weight=1):
+    """
+    A frame in the grid of `parent` whose size follows the window, not its
+    content: figures shown in it stretch to fill it.
+    """
+    panel = Frame(parent, width=1, height=1, bg=BG_COLOR)
+    panel.pack_propagate(False)
+    panel.grid(row=row, column=column, sticky="nsew", padx=3, pady=3)
+    parent.rowconfigure(row, weight=row_weight)
+    parent.columnconfigure(column, weight=column_weight)
+    panel.weights = (row, row_weight, column, column_weight)
+    return panel
+
+
+def set_panel_visible(panel, visible, collapse="column"):
+    """Show or hide a panel, giving its row or column of the grid to the others."""
+    row, row_weight, column, column_weight = panel.weights
+    if collapse == "column":
+        panel.master.columnconfigure(column, weight=column_weight if visible else 0)
+    else:
+        panel.master.rowconfigure(row, weight=row_weight if visible else 0)
+    if visible:
+        panel.grid()
+    else:
+        panel.grid_remove()
+
+
+def show_figure(panel, fig):
+    """Put a figure in a panel, filling it; returns the Tk widget."""
+    widget = FigureCanvasTkAgg(fig, master=panel).get_tk_widget()
+    widget.configure(highlightthickness=0, bg=BG_COLOR)
+    widget.pack(fill=BOTH, expand=True)
+    return widget
+
+
+def style_axes(ax):
+    ax.set_facecolor(PLOT_COLOR)
+    ax.spines[["top", "right"]].set_visible(False)
+
+
+def make_table(parent, title, rows, header_colors=(), wraplength=120):
+    """A titled table of labels: first column names, other columns values."""
+    frame = ttk.LabelFrame(parent, text=title, padding=(6, 2))
+    for i, row in enumerate(rows):
+        for j, value in enumerate(row):
+            label = ttk.Label(frame, text=value, wraplength=0 if j == 0 else wraplength, justify="left")
+            if i == 0 and j > 0:
+                label.configure(font=("DejaVu Sans", 10, "bold"))
+                if j - 1 < len(header_colors):
+                    label.configure(foreground=header_colors[j - 1])
+            label.grid(row=i, column=j, sticky="nw", padx=(0, 10), pady=1)
+    frame.pack(fill=X)
+    return frame
+
+
 def run_GUI():
     """
     This function runs the GUI, allowing the user to look at the result and manually curate the matches.
@@ -248,12 +328,22 @@ def run_GUI():
     global acg_plot
     global toggle_acg_val
     global acg_cache
+    global info_frame
+    global mark_label
+    global table_slot
+    global score_slot
+    global avg_panel
+    global trajectory_panel
+    global acg_panel
+    global raw_panel
+    global hist_panel
 
     # Try to load pre-calculated ACG cache
     acg_cache = load_acg_cache()
 
-    rcParams.update({"figure.autolayout": True})
-    rcParams.update({"font.size": 14})
+    saved_rcParams = dict(rcParams)  # restored when the window is closed
+    rcParams.update({"figure.autolayout": False})
+    rcParams.update({"font.size": 10})
     rcParams.update({"font.family": "DejaVu Sans"})
     color = "white"
     rcParams["text.color"] = color
@@ -272,14 +362,8 @@ def run_GUI():
     # Set window size to fit the screen with some padding
     window_width = screen_width - 100
     window_height = screen_height - 100
-    root.geometry(f"{window_width}x{window_height}+50+50")
-
-    # Configure column weights to prevent plot squashing
-    for i in range(7):  # Configure columns 0-6
-        root.columnconfigure(i, weight=1)
-    # Configure rows to expand properly
-    for i in range(10):  # Configure rows 0-9
-        root.rowconfigure(i, weight=1)
+    root.geometry(f"{window_width}x{window_height}+50+20")
+    root.minsize(min(1100, window_width), min(650, window_height))
 
     # downloaded theme from https://sourceforge.net/projects/tcl-awthemes/
     theme_path_rel = os.path.join("TkinterTheme", "awthemes-10.4.0")
@@ -293,14 +377,12 @@ def run_GUI():
     s.theme_use("awdark")
 
     # Configure fonts for all TTK widgets to use DejaVu Sans
-    s.configure(".", font=("DejaVu Sans", 12))
-    s.configure("TLabel", font=("DejaVu Sans", 12))
-    s.configure("TButton", font=("DejaVu Sans", 12))
+    for style_name in (".", "TLabel", "TButton", "TCheckbutton", "TRadiobutton"):
+        s.configure(style_name, font=("DejaVu Sans", 10))
     s.configure("TEntry", font=("DejaVu Sans", 10))
     s.configure("TCombobox", font=("DejaVu Sans", 10))
-    s.configure("TCheckbutton", font=("DejaVu Sans", 12))
-    s.configure("TRadiobutton", font=("DejaVu Sans", 12))
-    s.configure("TLabelFrame.Label", font=("DejaVu Sans", 12, "bold"))
+    s.configure("TLabelframe.Label", font=("DejaVu Sans", 10, "bold"))
+    s.configure("Probability.TLabel", font=("DejaVu Sans", 18, "bold"))
 
     root.title("UMPy - Manual Curation")
     # root.geometry('800x800')
@@ -323,23 +405,40 @@ def run_GUI():
     background = ttk.Frame(root)
     background.place(x=0, y=0, relwidth=1.0, relheight=1.0)
 
+    # layout: toolbar on top; below it a sidebar (unit selection and numbers)
+    # and the plot panels, which stretch with the window
+    root.columnconfigure(0, weight=0)
+    root.rowconfigure(1, weight=1)
+    toolbar = ttk.Frame(root, padding=(8, 6, 8, 2))
+    toolbar.grid(row=0, column=0, columnspan=4, sticky="ew")
+    sidebar = ttk.Frame(root, padding=(8, 2, 4, 8))
+    sidebar.grid(row=1, column=0, sticky="ns")
+    left_plots = ttk.Frame(root)
+    left_plots.grid(row=1, column=1, sticky="nsew")
+    root.columnconfigure(1, weight=5)
+    left_plots.columnconfigure(0, weight=1)
+    avg_panel = make_panel(left_plots, 0, 0)
+    trajectory_panel = make_panel(left_plots, 1, 0)
+    acg_panel = make_panel(left_plots, 2, 0)
+    raw_panel = make_panel(root, 1, 2, column_weight=4)
+    hist_panel = make_panel(root, 1, 3, column_weight=5)
+
     frame_table = ttk.LabelFrame(root)
     score_table = ttk.LabelFrame(root)
     avg_waveform_plot = Canvas(root)
     trajectory_plot = Canvas(root)
-    bayes_label = ttk.Label(root)
-    original_id_label = ttk.Label(root)
     raw_waveform_plot = Canvas(root)
     hist_plot = Canvas(root)
+    acg_plot = Canvas(root)  # all plot widgets must belong to this window
 
     # Unit entry
     ######################################################################################
     # Will have Unit A - color green and unit B- color Blue
-    entry_frame = ttk.LabelFrame(root, text="Select Units")
+    entry_frame = ttk.LabelFrame(sidebar, text="Select units", padding=(4, 2))
     label_a = ttk.Label(entry_frame, text="Unit A")
-    label_a.configure(foreground="green")
+    label_a.configure(foreground=UNIT_A_COLOR, font=("DejaVu Sans", 10, "bold"))
     label_b = ttk.Label(entry_frame, text="Unit B")
-    label_b.configure(foreground="blue")
+    label_b.configure(foreground=UNIT_B_COLOR, font=("DejaVu Sans", 10, "bold"))
 
     # select the session
     sessions_list = np.arange(1, param["n_sessions"] + 1).tolist()
@@ -350,14 +449,14 @@ def run_GUI():
         session_entry_b.set(1)
     else:
         session_entry_b.set(2)
-    label_session_a = ttk.Label(entry_frame, text="Session No.")
-    label_session_b = ttk.Label(entry_frame, text="Session No.")
+    label_session_a = ttk.Label(entry_frame, text="Session")
+    label_session_b = ttk.Label(entry_frame, text="Session")
 
     # select CV
     CV_options = [("Avg", 0), ("(1,2)", 1), ("(2,1)", 2)]
     CV_tkinter = IntVar()
     CV_tkinter.set(0)
-    label_cv = ttk.Label(entry_frame, text="Select the cv option")
+    label_cv = ttk.Label(entry_frame, text="CV")
     for i, option in enumerate(CV_options):
         RadioCV = ttk.Radiobutton(
             entry_frame,
@@ -487,13 +586,13 @@ def run_GUI():
     session_entry_b.grid(row=1, column=4, padx=15)
     entry_a.grid(row=2, column=1, columnspan=2, stick="WE", padx=5)
     entry_b.grid(row=2, column=3, columnspan=2, sticky="WE", padx=5)
-    swap_button.grid(row=3, column=2, columnspan=2, sticky="WE")
+    swap_button.grid(row=3, column=2, columnspan=2, sticky="WE", pady=(4, 0))
     ######################################################################################
 
     # MatchButtons
     ######################################################################################
-    match_button = ttk.Button(root, text="Set as Match", command=set_match)
-    non_match_button = ttk.Button(root, text="Set as Non Match", command=set_not_match)
+    match_button = ttk.Button(toolbar, text="\u2713  Match (M)", command=set_match)
+    non_match_button = ttk.Button(toolbar, text="\u2717  Non-match (N)", command=set_not_match)
 
     # Toggle Plots
     ######################################################################################
@@ -503,14 +602,14 @@ def run_GUI():
     toggle_raw_val.set(False)
     toggle_UM_score_val.set(False)
     toggle_acg_val.set(True)  # Default to hiding ACGs
-    toggle_raw_plot = ttk.Checkbutton(
-        root, text="Hide Raw Data", variable=toggle_raw_val
-    )
     toggle_UM_score_plot = ttk.Checkbutton(
-        root, text="Hide UM Score Histograms", variable=toggle_UM_score_val
+        toolbar, text="Hide histograms", variable=toggle_UM_score_val, command=lambda: update(None)
+    )
+    toggle_raw_plot = ttk.Checkbutton(
+        toolbar, text="Hide raw data", variable=toggle_raw_val, command=lambda: update(None)
     )
     toggle_acg_plot = ttk.Checkbutton(
-        root, text="Hide Autocorrelograms (ACGs)", variable=toggle_acg_val
+        toolbar, text="Hide autocorrelograms", variable=toggle_acg_val, command=lambda: update(None)
     )
 
     # Set up Key-Board shortcuts
@@ -525,40 +624,45 @@ def run_GUI():
     root.bind_all("e", set_not_match)
     root.bind_all("n", set_not_match)
 
-    # Grid the units
-    entry_frame.grid(row=2, column=0, pady=5, padx=5)
-    match_button.grid(row=1, column=0, sticky="W", padx=10, pady=5)
-    non_match_button.grid(row=1, column=1, sticky="W", padx=10, pady=5)
-    toggle_UM_score_plot.grid(row=1, column=2, sticky="W", padx=10, pady=5)
-    toggle_raw_plot.grid(row=1, column=3, sticky="W", padx=10, pady=5)
-    toggle_acg_plot.grid(row=1, column=4, sticky="W", padx=10, pady=5)
+    # Toolbar: buttons and toggles
+    match_button.pack(side=LEFT, padx=(0, 6))
+    non_match_button.pack(side=LEFT, padx=(0, 24))
+    toggle_UM_score_plot.pack(side=LEFT, padx=(0, 14))
+    toggle_raw_plot.pack(side=LEFT, padx=(0, 14))
+    toggle_acg_plot.pack(side=LEFT)
 
-    # Create visual legend plots outside plots
+    # Visual legends, on the right of the toolbar
     global unit_legend_plot
     global hist_legend_plot
-    create_unit_legend()
-    create_hist_legend()
+    legend = ttk.Frame(toolbar)
+    legend.pack(side=RIGHT)
+    unit_legend_plot = create_unit_legend(legend)
+    hist_legend_plot = create_hist_legend(legend)
+    unit_legend_plot.pack(side=LEFT, padx=(0, 20))
+    hist_legend_plot.pack(side=LEFT)
 
-    unit_legend_plot.grid(row=0, column=1, columnspan=2, sticky="W", padx=10, pady=5)
-    hist_legend_plot.grid(row=0, column=3, columnspan=4, sticky="W", padx=10, pady=5)
-
-    # Configure grid weights to auto-adjust subpanels
-    root.grid_rowconfigure(0, weight=1)
-    root.grid_columnconfigure(0, weight=1)
-    entry_frame.grid_rowconfigure(0, weight=1)
-    entry_frame.grid_columnconfigure(0, weight=1)
+    # Sidebar: unit selection, probability, tables
+    entry_frame.pack(in_=sidebar, fill=X)
+    info_frame = ttk.LabelFrame(sidebar, text="Match probability", padding=(6, 2))
+    info_frame.pack(fill=X, pady=(8, 0))
+    bayes_label = ttk.Label(info_frame, style="Probability.TLabel")
+    bayes_label.pack(anchor="w")
+    original_id_label = ttk.Label(info_frame)
+    original_id_label.pack(anchor="w")
+    mark_label = ttk.Label(info_frame)
+    mark_label.pack(anchor="w")
+    table_slot = ttk.Frame(sidebar)
+    table_slot.pack(fill=X, pady=(8, 0))
+    score_slot = ttk.Frame(sidebar)
+    score_slot.pack(fill=X, pady=(8, 0))
 
     update(None)
     match_idx = 0
 
     root.mainloop()
 
-    # set default plot color back to black
-    color = "black"
-    rcParams["text.color"] = color
-    rcParams["axes.labelcolor"] = color
-    rcParams["xtick.color"] = color
-    rcParams["ytick.color"] = color
+    # leave the notebook's plot settings as they were
+    dict.update(rcParams, saved_rcParams)
 
     return is_match, not_match, matches_GUI
 
@@ -706,59 +810,24 @@ def process_info_for_GUI(
     avg_waveform_per_tp_avg = np.mean(avg_waveform_per_tp, axis=-1)
 
 
-def create_unit_legend():
-    """Create visual legend for unit colors"""
-    global unit_legend_plot
-
-    fig = Figure(figsize=(6, 0.5), dpi=100)
-    fig.patch.set_facecolor("#33393b")
-
-    ax = fig.add_subplot(111)
-    ax.set_facecolor("#33393b")
-
-    # Draw legend lines and text
-    ax.plot([0, 0.15], [0.5, 0.5], "g-", lw=3)
-    ax.text(0.18, 0.5, "Unit A", color="white", fontsize=12, va="center")
-
-    ax.plot([0.6, 0.75], [0.5, 0.5], "b-", lw=3)
-    ax.text(0.78, 0.5, "Unit B", color="white", fontsize=12, va="center")
-
-    ax.set_xlim(0, 1.2)
-    ax.set_ylim(0, 1)
-    ax.axis("off")
-
-    unit_legend_plot = FigureCanvasTkAgg(fig, master=root)
-    unit_legend_plot.draw()
-    unit_legend_plot = unit_legend_plot.get_tk_widget()
+def create_unit_legend(parent):
+    """Colour key of the two units."""
+    frame = ttk.Frame(parent)
+    for text, color in (("Unit A", UNIT_A_COLOR), ("Unit B", UNIT_B_COLOR)):
+        ttk.Label(frame, text=f"\u25a0 {text}", foreground=color).pack(side=LEFT, padx=(0, 8))
+    return frame
 
 
-def create_hist_legend():
-    """Create visual legend for histogram colors"""
-    global hist_legend_plot
-
-    fig = Figure(figsize=(8, 0.5), dpi=100)
-    fig.patch.set_facecolor("#33393b")
-
-    ax = fig.add_subplot(111)
-    ax.set_facecolor("#33393b")
-
-    # Draw legend elements
-    ax.plot([0, 0.1], [0.5, 0.5], "orange", lw=3)
-    ax.text(0.12, 0.5, "All scores", color="white", fontsize=10, va="center")
-
-    ax.plot([0.35, 0.45], [0.5, 0.5], "magenta", lw=3)
-    ax.text(0.47, 0.5, "Expected matches", color="white", fontsize=10, va="center")
-
-    ax.plot([0.75, 0.85], [0.5, 0.5], "white", lw=2, linestyle="--")
-    ax.text(0.87, 0.5, "Current pair", color="white", fontsize=10, va="center")
-
-    ax.set_xlim(0, 1.2)
-    ax.set_ylim(0, 1)
-    ax.axis("off")
-
-    hist_legend_plot = FigureCanvasTkAgg(fig, master=root)
-    hist_legend_plot.draw()
-    hist_legend_plot = hist_legend_plot.get_tk_widget()
+def create_hist_legend(parent):
+    """Colour key of the score histograms."""
+    frame = ttk.Frame(parent)
+    for text, color in (
+        ("\u25a0 All pairs", ALL_SCORES_COLOR),
+        ("\u25a0 Expected matches", MATCHED_SCORES_COLOR),
+        ("\u2506 This pair", "white"),
+    ):
+        ttk.Label(frame, text=text, foreground=color).pack(side=LEFT, padx=(0, 8))
+    return frame
 
 
 def compute_acg(spike_times, bin_size=0.001, max_lag=0.05):
@@ -833,8 +902,7 @@ def plot_acgs(unit_a, unit_b):
         acg_plot.destroy()
 
     # Create figure for single overlaid ACG plot
-    fig = Figure(figsize=(3, 3), dpi=100)
-    fig.patch.set_facecolor("#33393b")
+    fig = new_figure()
 
     # Create single subplot for overlaid ACGs
     ax = fig.add_subplot(1, 1, 1)
@@ -865,8 +933,8 @@ def plot_acgs(unit_a, unit_b):
             ax.plot(
                 positive_centers,
                 positive_autocorr,
-                color="green",
-                linewidth=2,
+                color=UNIT_A_COLOR,
+                linewidth=1.5,
                 alpha=0.8,
                 label=f"Unit A ({unit_a})",
             )
@@ -895,8 +963,8 @@ def plot_acgs(unit_a, unit_b):
             ax.plot(
                 positive_centers,
                 positive_autocorr,
-                color="blue",
-                linewidth=2,
+                color=UNIT_B_COLOR,
+                linewidth=1.5,
                 alpha=0.8,
                 label=f"Unit B ({unit_b})",
             )
@@ -943,11 +1011,7 @@ def plot_acgs(unit_a, unit_b):
         ax.set_ylim(0, 1)
         ax.axis("off")
 
-    # Create canvas and position to the right of waveform plot
-    acg_canvas = FigureCanvasTkAgg(fig, master=root)
-    acg_canvas.draw()
-    acg_plot = acg_canvas.get_tk_widget()
-    acg_plot.grid(row=3, column=3, rowspan=2, padx=5, pady=5, sticky="nsew")
+    acg_plot = show_figure(acg_panel, fig)
 
 
 def get_spike_times_for_unit(unit_id):
@@ -1050,6 +1114,10 @@ def update(event):
 
     add_probability_label(unit_a, unit_b, CV_option)
     add_original_ID(unit_a, unit_b)
+    show_mark(unit_a, unit_b)
+    set_panel_visible(raw_panel, not toggle_raw_val.get())
+    set_panel_visible(hist_panel, not toggle_UM_score_val.get())
+    set_panel_visible(acg_panel, not toggle_acg_val.get(), collapse="row")
 
     if toggle_UM_score_val.get() is False:
         # plot histograms based of off the CV
@@ -1788,71 +1856,49 @@ def get_score_histograms(scores_to_include, output_threshold):
 
 
 def add_original_ID(UnitA, UnitB):
-    global original_id_label
-    global root
     global clus_info
-
-    if original_id_label.winfo_exists():
-        original_id_label.destroy()
 
     try:
         original_id_a = int(clus_info["original_ids"][UnitA].squeeze())
         original_id_b = int(clus_info["original_ids"][UnitB].squeeze())
-        original_id_label = ttk.Label(
-            root,
-            text=f"The Original Unit IDs are:\nUnit A: {original_id_a}   Unit B: {original_id_b}",
-            borderwidth=2,
-            relief="groove",
-        )
+        text = f"Original IDs   A: {original_id_a}   B: {original_id_b}"
     except IndexError as e:
         print(f"Error: {e}")
-        original_id_label = ttk.Label(
-            root, text="Error: Unit ID out of bounds", borderwidth=2, relief="groove"
-        )
-
-    original_id_label.grid(row=2, column=2, ipadx=5, ipady=5)
+        text = "Error: Unit ID out of bounds"
+    original_id_label.configure(text=text)
 
 
 def add_probability_label(UnitA, UnitB, CVoption):
-    global bayes_label
+    output = output_avg if CVoption == -1 else output_GUI[CVoption]
+    bayes_label.configure(text=f"{output[UnitA, UnitB]:.5f}")
 
-    if bayes_label.winfo_exists():
-        bayes_label.destroy()
 
-    if CVoption == -1:
-        bayes_label = ttk.Label(
-            root,
-            text=f"The UM probabilty for this match is:\n {np.round(output_avg[UnitA, UnitB], 5)}",
-            borderwidth=2,
-            relief="groove",
-        )
-        bayes_label.grid(row=2, column=1, ipadx=5, ipady=5)
+def show_mark(unit_a, unit_b):
+    """Show how the current pair has been marked."""
+    if [unit_a, unit_b] in not_match:
+        mark_label.configure(text="Marked: non-match", foreground="#ff6b6b")
+    elif [unit_a, unit_b] in is_match:
+        mark_label.configure(text="Marked: match", foreground=UNIT_A_COLOR)
     else:
-        bayes_label = ttk.Label(
-            root,
-            text=f"The UM probabilty for this match is:\n {np.round(output_GUI[CVoption][UnitA, UnitB], 5)}",
-            borderwidth=2,
-            relief="groove",
-        )
-        bayes_label.grid(row=2, column=1, ipadx=5, ipady=5)
+        mark_label.configure(text="Not marked", foreground="#9a9a9a")
+
+
+def mark_pair(add_to, remove_from):
+    """Mark the current pair; the last choice for a pair counts."""
+    unit_a = int(entry_a.get())
+    unit_b = int(entry_b.get())
+    pairs = [[unit_a, unit_b], [unit_b, unit_a]]
+    remove_from[:] = [pair for pair in remove_from if pair not in pairs]
+    add_to.extend(pair for pair in pairs if pair not in add_to)
+    show_mark(unit_a, unit_b)
 
 
 def set_match(event=None):
-    global is_match
-    unit_a = int(entry_a.get())
-    unit_b = int(entry_b.get())
-
-    is_match.append([unit_a, unit_b])
-    is_match.append([unit_b, unit_a])
+    mark_pair(is_match, not_match)
 
 
 def set_not_match(event=None):
-    global not_match
-    unit_a = int(entry_a.get())
-    unit_b = int(entry_b.get())
-
-    not_match.append([unit_a, unit_b])
-    not_match.append([unit_b, unit_a])
+    mark_pair(not_match, is_match)
 
 
 def MakeTable(table):
@@ -1861,18 +1907,9 @@ def MakeTable(table):
     if frame_table.winfo_exists() == 1:
         frame_table.destroy()
 
-    total_rows = len(table)
-    total_columns = len(table[0])
-
-    colors = ["black", "green", "blue"]
-    frame_table = ttk.LabelFrame(root, text="UnitData")
-    for i in range(total_rows):
-        for j in range(total_columns):
-            e = ttk.Entry(frame_table, width=20)
-            e.insert(END, table[i][j])
-            e.configure(state="readonly")
-            e.grid(row=i, column=j)
-    frame_table.grid(row=4, column=0, padx=10, pady=10)
+    # arrays as text without brackets and padding
+    rows = [[" ".join(str(v).replace("[", " ").replace("]", " ").split()) for v in row] for row in table]
+    frame_table = make_table(table_slot, "Unit data", rows, header_colors=(UNIT_A_COLOR, UNIT_B_COLOR), wraplength=130)
 
 
 # get table data #ADD STABILTY - prob of unit with itself accros cv
@@ -2003,19 +2040,8 @@ def make_unit_score_table(table):
     if score_table.winfo_exists() == 1:
         score_table.destroy()
 
-    total_rows = len(table)
-    total_columns = len(table[0])
-
-    colors = ["black", "Purple"]
-    score_table = ttk.LabelFrame(root, text="UM Scores")
-    for i in range(total_rows):
-        for j in range(total_columns):
-            e = ttk.Entry(score_table, width=30)
-            e.insert(END, table[i][j])
-            e.configure(state="readonly")
-            e.grid(row=i, column=j)
-
-    score_table.grid(row=5, column=0, columnspan=2, padx=10, pady=10)
+    rows = [table[0]] + [[SCORE_NAMES.get(name, name), value] for name, value in table[1:]]
+    score_table = make_table(score_slot, "Scores", rows)
 
 
 def plot_avg_waveforms(UnitA, UnitB, CV):
@@ -2023,35 +2049,22 @@ def plot_avg_waveforms(UnitA, UnitB, CV):
     if avg_waveform_plot.winfo_exists() == 1:
         avg_waveform_plot.destroy()
 
-    fig = Figure(figsize=(3, 3), dpi=100)
-    fig.patch.set_facecolor("#33393b")
-
-    plt1 = fig.add_subplot(111)
-    # plt1.spines[["left", "bottom"]].set_position(("data", 0))
-    plt1.spines[["bottom"]].set_position(("data", 0))
-    plt1.spines[["top", "right"]].set_visible(False)
-    plt1.patch.set_facecolor("#2d2d2d")
-    plt1.xaxis.set_label_coords(0.9, 0)
+    fig = new_figure()
+    ax = fig.add_subplot(111)
+    style_axes(ax)
+    ax.axhline(0, color="grey", lw=0.5)
 
     if CV == "Avg":
-        plt1.plot(avg_waveform_avg[:, UnitA], "g", label=f"Unit A ({UnitA})")
-        plt1.plot(avg_waveform_avg[:, UnitB], "b", label=f"Unit B ({UnitB})")
-        plt1.set_xlabel("Time (ms)")
-        plt1.set_ylabel("Amplitude (µV)")
-        # plt1.set_xlim(left = 0)
-        # plt1.set_xticks([])
-
+        wave_a, wave_b = avg_waveform_avg[:, UnitA], avg_waveform_avg[:, UnitB]
     else:
-        plt1.plot(avg_waveform[:, UnitA, CV[0]], "g", label=f"Unit A ({UnitA})")
-        plt1.plot(avg_waveform[:, UnitB, CV[1]], "b", label=f"Unit B ({UnitB})")
-        plt1.set_xlabel("Time (ms)")
-        plt1.set_ylabel("Amplitude (µV)")
-        # plt1.set_xlim(left = 0)
+        wave_a, wave_b = avg_waveform[:, UnitA, CV[0]], avg_waveform[:, UnitB, CV[1]]
+    ax.plot(wave_a, color=UNIT_A_COLOR, label=f"Unit A ({UnitA})")
+    ax.plot(wave_b, color=UNIT_B_COLOR, label=f"Unit B ({UnitB})")
+    ax.set_title("Average waveform")
+    ax.set_xlabel("Time (samples)")
+    ax.set_ylabel("Amplitude (µV)")
 
-    avg_waveform_plot = FigureCanvasTkAgg(fig, master=root)
-    avg_waveform_plot.draw()
-    avg_waveform_plot = avg_waveform_plot.get_tk_widget()
-    avg_waveform_plot.grid(row=3, column=0)
+    avg_waveform_plot = show_figure(avg_panel, fig)
 
 
 def plot_trajectories(UnitA, UnitB, CV):
@@ -2059,31 +2072,29 @@ def plot_trajectories(UnitA, UnitB, CV):
     if trajectory_plot.winfo_exists() == 1:
         trajectory_plot.destroy()
 
-    fig = Figure(figsize=(3, 3), dpi=100)
-    fig.patch.set_facecolor("#33393b")
-
+    fig = new_figure()
     plt2 = fig.add_subplot(111)
-    plt2.patch.set_facecolor("#2d2d2d")
-    plt2.set_aspect(0.5)
-    plt2.spines[["right", "top"]].set_visible(False)
+    style_axes(plt2)
+    plt2.set_aspect(0.5, adjustable="datalim")  # fill the panel
+    plt2.set_title("Trajectory")
 
     if CV == "Avg":
         # AM not doing a time averaged WaveIDX (where you fins goodtimepoints), will just uses CV 0 for both
         plt2.plot(
             avg_waveform_per_tp_avg[1, UnitA, wave_idx[UnitA, :, 0].astype(bool)],
             avg_waveform_per_tp_avg[2, UnitA, wave_idx[UnitA, :, 0].astype(bool)],
-            "g",
+            color=UNIT_A_COLOR,
             label=f"Unit A ({UnitA})",
         )
-        plt2.scatter(avg_centroid_avg[1, UnitA], avg_centroid_avg[2, UnitA], c="g")
+        plt2.scatter(avg_centroid_avg[1, UnitA], avg_centroid_avg[2, UnitA], color=UNIT_A_COLOR)
 
         plt2.plot(
             avg_waveform_per_tp_avg[1, UnitB, wave_idx[UnitB, :, 0].astype(bool)],
             avg_waveform_per_tp_avg[2, UnitB, wave_idx[UnitB, :, 0].astype(bool)],
-            "b",
+            color=UNIT_B_COLOR,
             label=f"Unit B ({UnitB})",
         )
-        plt2.scatter(avg_centroid_avg[1, UnitB], avg_centroid_avg[2, UnitB], c="b")
+        plt2.scatter(avg_centroid_avg[1, UnitB], avg_centroid_avg[2, UnitB], color=UNIT_B_COLOR)
 
         plt2.set_xlabel(r"X position ($\mu$m)")
         plt2.set_ylabel(r"Y position ($\mu$m)")
@@ -2096,11 +2107,11 @@ def plot_trajectories(UnitA, UnitB, CV):
             avg_waveform_per_tp[
                 2, UnitA, wave_idx[UnitA, :, CV[0]].astype(bool), CV[0]
             ],
-            "g",
+            color=UNIT_A_COLOR,
             label=f"Unit A ({UnitA})",
         )
         plt2.scatter(
-            avg_centroid[1, UnitA, CV[0]], avg_centroid[2, UnitA, CV[0]], c="g"
+            avg_centroid[1, UnitA, CV[0]], avg_centroid[2, UnitA, CV[0]], color=UNIT_A_COLOR
         )
 
         plt2.plot(
@@ -2110,21 +2121,17 @@ def plot_trajectories(UnitA, UnitB, CV):
             avg_waveform_per_tp[
                 2, UnitB, wave_idx[UnitB, :, CV[1]].astype(bool), CV[1]
             ],
-            "b",
+            color=UNIT_B_COLOR,
             label=f"Unit B ({UnitB})",
         )
         plt2.scatter(
-            avg_centroid[1, UnitB, CV[1]], avg_centroid[2, UnitB, CV[1]], c="b"
+            avg_centroid[1, UnitB, CV[1]], avg_centroid[2, UnitB, CV[1]], color=UNIT_B_COLOR
         )
 
         plt2.set_xlabel(r"X position ($\mu$m)")
         plt2.set_ylabel(r"Y position ($\mu$m)")
 
-    trajectory_plot = FigureCanvasTkAgg(fig, master=root)
-    trajectory_plot.draw()
-    trajectory_plot = trajectory_plot.get_tk_widget()
-    #    TrajectoryPlot.configure(bg = '#33393b')
-    trajectory_plot.grid(row=3, column=1, columnspan=2)
+    trajectory_plot = show_figure(trajectory_panel, fig)
 
 
 def order_good_sites(good_sites, channel_pos, n_sessions):
@@ -2191,14 +2198,14 @@ def plot_raw_waveforms(unit_a, unit_b, CV):
     if raw_waveform_plot.winfo_exists() == 1:
         raw_waveform_plot.destroy()
 
-    fig = Figure(figsize=(4, 6), dpi=100)
-    fig.set_tight_layout(False)
-    fig.patch.set_facecolor("#33393b")
+    fig = new_figure(constrained=False)  # the axes are placed by hand below
 
-    main_ax = fig.add_axes([0.2, 0.2, 0.8, 0.8])
-    main_ax.set_facecolor("#2d2d2d")
-    main_ax_offset = 0.2
-    main_ax_scale = 0.8
+    # left, bottom, width, height of the probe plot, as fractions of the panel
+    left, bottom, width, height = 0.27, 0.08, 0.71, 0.88
+    main_ax = fig.add_axes([left, bottom, width, height])
+    main_ax.set_facecolor(PLOT_COLOR)
+    main_ax.set_title("Raw waveforms")
+    main_ax.tick_params(labelsize=8.5)
 
     if CV == "Avg":
         good_channels = nearest_channels(
@@ -2250,53 +2257,39 @@ def plot_raw_waveforms(unit_a, unit_b, CV):
     for i in range(9):
         for j in range(2):
             # may need to change this positioning if units sizes are irregular
-            if j == 0:
-                # The peak in the waveform is not half way, so maths says the x axis should be starting at
-                # 0.1 and 0.6 so the middle is at 0.25/0.76 however chosen these values so it loks better by eye
-
-                #
-                ax = fig.add_axes(
-                    [
-                        main_ax_offset + main_ax_scale * 0.25,
-                        main_ax_offset
-                        + main_ax_scale * (i / 9 - 1 / 18 + waveform_y_offset),
-                        main_ax_scale * 0.25,
-                        main_ax_scale * 1 / 9,
-                    ]
-                )
-            if j == 1:
-                ax = fig.add_axes(
-                    [
-                        main_ax_offset + main_ax_scale * 0.75,
-                        main_ax_offset
-                        + main_ax_scale * (i / 9 - 1 / 18 + waveform_y_offset),
-                        main_ax_scale * 0.25,
-                        main_ax_scale * 1 / 9,
-                    ]
-                )
+            # The peak in the waveform is not half way, so these x positions
+            # were chosen to look centred on the two channel columns
+            ax = fig.add_axes(
+                [
+                    left + width * (0.25 if j == 0 else 0.75),
+                    bottom + height * (i / 9 - 1 / 18 + waveform_y_offset),
+                    width * 0.25,
+                    height / 9,
+                ]
+            )
 
             if CV == "Avg":
                 ax.plot(
                     waveform[unit_a, :, good_channels[i * 2 + j]]
                     .mean(axis=-1)
                     .squeeze(),
-                    color="g",
+                    color=UNIT_A_COLOR,
                 )
                 ax.plot(
                     waveform[unit_b, :, good_channels[i * 2 + j]]
                     .mean(axis=-1)
                     .squeeze(),
-                    color="b",
+                    color=UNIT_B_COLOR,
                     lw=0.8,
                 )
             else:
                 ax.plot(
                     waveform[unit_a, :, good_channels[i * 2 + j], CV[0]].squeeze(),
-                    color="g",
+                    color=UNIT_A_COLOR,
                 )
                 ax.plot(
                     waveform[unit_b, :, good_channels[i * 2 + j], CV[1]].squeeze(),
-                    color="b",
+                    color=UNIT_B_COLOR,
                     lw=0.8,
                 )
             ax.set_ylim(sub_min_y, sub_max_y)
@@ -2305,17 +2298,10 @@ def plot_raw_waveforms(unit_a, unit_b, CV):
     main_ax.spines.right.set_visible(False)
     main_ax.spines.top.set_visible(False)
     main_ax.set_xticks([min_x, max_x])
-    main_ax.set_xlabel("X position ($\mu$m)", size=14)
-    main_ax.set_ylabel("Y position ($\mu$m)", size=14)
+    main_ax.set_xlabel("X position ($\mu$m)")
+    main_ax.set_ylabel("Y position ($\mu$m)")
 
-    raw_waveform_plot = FigureCanvasTkAgg(fig, master=root)
-    raw_waveform_plot.draw()
-    raw_waveform_plot = raw_waveform_plot.get_tk_widget()
-    # RawWaveformPlot.configure(bg = '#33393b')
-
-    raw_waveform_plot.grid(
-        row=3, column=4, columnspan=2, rowspan=4, padx=15, pady=25, ipadx=15
-    )
+    raw_waveform_plot = show_figure(raw_panel, fig)
 
 
 def plot_histograms(hist_names, hist, hist_matched, scores_to_include, unit_a, unit_b):
@@ -2324,54 +2310,25 @@ def plot_histograms(hist_names, hist, hist_matched, scores_to_include, unit_a, u
     if hist_plot.winfo_exists() == 1:
         hist_plot.destroy()
 
-    fig = Figure(figsize=(4, 6), dpi=100, layout="constrained")
-    fig.patch.set_facecolor("#33393b")
-    axs = fig.subplots(3, 2, sharex="col")
-    axs = axs.flat
-
-    # Create title mapping
-    title_mapping = {
-        "amp_score": "Amplitude score",
-        "spatial_decay_score": "Spatial decay score",
-        "centroid_overlord_score": "C'oid overlord score",
-        "centroid_dist": "C'oid distance score",
-        "waveform_score": "Waveform score",
-        "trajectory_score": "Trajectory score",
-    }
+    fig = new_figure()
+    # one column for a few scores (e.g. DeepUnitMatch has two), otherwise two
+    n_columns = 1 if len(hist) <= 3 else 2
+    n_rows = -(-len(hist) // n_columns)
+    axs = fig.subplots(n_rows, n_columns, sharex="col", squeeze=False)
+    axs = list(axs.flat)
+    for ax in axs[len(hist) :]:
+        ax.set_visible(False)
 
     # loop over indexes..
     for i in range(len(hist)):
-        axs[i].step(
-            hist[i][1][:-1],
-            hist[i][0],
-            color="orange",
-            label="All scores" if i == 0 else "",
-        )
-        axs[i].step(
-            hist_matched[i][1][:-1],
-            hist_matched[i][0],
-            color="magenta",
-            label="Expected matches" if i == 0 else "",
-        )
+        style_axes(axs[i])
+        axs[i].step(hist[i][1][:-1], hist[i][0], color=ALL_SCORES_COLOR)
+        axs[i].step(hist_matched[i][1][:-1], hist_matched[i][0], color=MATCHED_SCORES_COLOR)
         axs[i].set_ylim(bottom=0)
+        axs[i].set_title(SCORE_NAMES.get(hist_names[i], hist_names[i]), fontsize=10 if n_columns == 1 else 8.5)
+        axs[i].tick_params(labelsize=10 if n_columns == 1 else 8)
+        if i % n_columns == 0:
+            axs[i].set_ylabel("% units")
+        axs[i].axvline(scores_to_include[hist_names[i]][unit_a, unit_b], ls="--", color="white")
 
-        # Use improved title from mapping
-        plot_title = title_mapping.get(hist_names[i], hist_names[i])
-        axs[i].set_title(plot_title, fontsize=12)
-
-        # Add ylabel
-        axs[i].set_ylabel("% units", fontsize=10)
-
-        axs[i].axvline(
-            scores_to_include[hist_names[i]][unit_a, unit_b],
-            ls="--",
-            color="white",
-            label="Current match pair" if i == 0 else "",
-        )
-        axs[i].set_facecolor("#2d2d2d")
-
-    hist_plot = FigureCanvasTkAgg(fig, master=root)
-    hist_plot.draw()
-    hist_plot = hist_plot.get_tk_widget()
-
-    hist_plot.grid(row=3, column=6, columnspan=2, rowspan=4, padx=5, pady=20)
+    hist_plot = show_figure(hist_panel, fig)

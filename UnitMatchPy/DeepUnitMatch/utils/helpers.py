@@ -11,15 +11,31 @@ import sys
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # .../UnitMatchPy/DeepUnitMatch
 
-# Paper-analysis paths come from PaperAnalyses/pipeline_config.py (single source
-# of truth for the whole pipeline). PROJECT_ROOT is the merged-data analysis
-# output root (matchtables DB, results, per-location model outputs);
-# METADATA_INDEX_PATH holds the recording date of every session.
-sys.path.insert(0, os.path.join(os.path.dirname(REPO_ROOT), "PaperAnalyses"))
-import pipeline_config as _cfg  # noqa: E402
 
-PROJECT_ROOT = _cfg.ANALYSIS_OUTPUT
-METADATA_INDEX_PATH = _cfg.METADATA_INDEX_PATH
+def _paper_config():
+    """
+    PaperAnalyses/pipeline_config.py, the paths of the paper analysis. Imported
+    only when needed: PaperAnalyses/ is not part of the installed package.
+    """
+    path = os.path.join(os.path.dirname(REPO_ROOT), "PaperAnalyses")
+    if path not in sys.path:
+        sys.path.insert(0, path)
+    import pipeline_config
+
+    return pipeline_config
+
+
+def __getattr__(name):
+    # PROJECT_ROOT (merged-data analysis output), METADATA_INDEX_PATH (recording
+    # date of every session) and _cfg, as used by the paper-analysis scripts
+    if name == "_cfg":
+        return _paper_config()
+    if name == "PROJECT_ROOT":
+        return _paper_config().ANALYSIS_OUTPUT
+    if name == "METADATA_INDEX_PATH":
+        return _paper_config().METADATA_INDEX_PATH
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
 
 _metadata_index_cache = None
 
@@ -112,6 +128,7 @@ def _load_metadata_index():
     """Load and cache the committed metadata_index.json (built once per process)."""
     global _metadata_index_cache
     if _metadata_index_cache is None:
+        METADATA_INDEX_PATH = _paper_config().METADATA_INDEX_PATH
         if not os.path.isfile(METADATA_INDEX_PATH):
             raise FileNotFoundError(
                 f"Metadata index not found at {METADATA_INDEX_PATH}; "
@@ -142,7 +159,7 @@ def _index_entry(key: str):
     index = _load_metadata_index()
     if key not in index:
         raise KeyError(
-            f"'{key}' is not in the metadata index ({METADATA_INDEX_PATH}); "
+            f"'{key}' is not in the metadata index ({_paper_config().METADATA_INDEX_PATH}); "
             f"re-run build_metadata_index.py if this location is new."
         )
     return index[key]
@@ -167,7 +184,7 @@ def session_folders(mouse, probe, loc):
     if key not in _session_folder_cache:
         mapping = None
         for method in ("DeepUnitMatch", "UMPy"):
-            path = os.path.join(PROJECT_ROOT, mouse, probe, loc, method, "UMparam.pickle")
+            path = os.path.join(_paper_config().ANALYSIS_OUTPUT, mouse, probe, loc, method, "UMparam.pickle")
             if os.path.isfile(path):
                 with open(path, "rb") as f:
                     index = pickle.load(f).get("session_index")

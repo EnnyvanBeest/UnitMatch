@@ -23,8 +23,8 @@ To give maximum user control over the displayed infomaition the folowing can be 
 - The orginal Unit ID (as given in the list of good units) is displayed in the top right, the Unit ID in the unit selection is the UnitMatch ID
     this is so every unit has a unique ID
 - Colors: Green = UnitA, Blue = UnitB
-- Colors Histogram: ALL scores = Orange, Expected Matches = Magenta
+- Colors Histogram: ALL scores = Orange, Expected Matches = Magenta, current pair = white dashed line
 - The raw waveforom plots are scaled sothe waveform plots have the same scale where the min and max values are those found in Unit A for the selected channels
 - Stability, is the probabilty a unit matched with itself across CV. A value near 1 mean the unit mathces well with itself, while a value closer to 0 suggests the unit may not be stable.
-- Hiding the raw waveform plots and UM score histograms, will speed up the refresh time of the GUI, slecting a toggle won't 
-imediatley hide the plots, instead they will not update when toggled on.
+- The panels stretch with the window. Hiding the raw waveforms, score histograms or autocorrelograms gives their space to the other plots and speeds up the refresh.
+- The match probability box shows whether the current pair is marked; marking it again with the other choice replaces the mark.

@@ -10,14 +10,21 @@ from torch.utils.data import DataLoader
 from torch.utils.tensorboard import SummaryWriter
 from pathlib import Path
 
-from utils import metric
-from utils.losses_v2 import *
-from utils.npdataset_v2 import (
+import sys
+
+# Paper scripts also import this module as `train.train_finetunev2` with only DeepUnitMatch/ on
+# the path; make the DeepUnitMatch package itself importable in that case.
+if not (__package__ or "").startswith("DeepUnitMatch"):
+    sys.path.append(str(Path(__file__).resolve().parents[2]))
+
+from DeepUnitMatch.utils import metric
+from DeepUnitMatch.utils.losses_v2 import *
+from DeepUnitMatch.utils.npdataset_v2 import (
     NeuropixelsDataset_cortexlab,
     TrainExperimentBatchSampler,
     ValidationExperimentBatchSampler,
 )
-from utils.mymodel import *
+from DeepUnitMatch.utils.mymodel import *
 
 logger = logging.getLogger(__name__)
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")

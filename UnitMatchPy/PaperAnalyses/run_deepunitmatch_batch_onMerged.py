@@ -606,33 +606,20 @@ def keep_units(sess, kept_idx):
 # (run_umpy_core: per-session-pair score alignment before drift correction,
 # drift correction, one Naive Bayes fitted over the whole dataset with its
 # prior, match threshold, unique-ID assignment); only the scores differ.
-# UMPy uses its six engineered metrics; DeepUnitMatch uses the DNN similarity
-# plus UMPy's centroid distance. In the total score (thresholds, candidate
-# pairs, drift correction) the similarity is weighted 5:1 against the
-# distance, i.e. the same ratio as UMPy's five waveform metrics to its one
-# centroid distance; the Naive Bayes uses the two scores as its predictors.
-DUM_SCORES = ["similarity", "centroid_dist"]
+# UMPy uses its six engineered metrics; DeepUnitMatch's scores and weights are
+# the package's (DeepUnitMatch/testing/test.py), shared with the demo notebook.
+DUM_SCORES = test.DUM_SCORES
 # UMPy's six scores (ov.extract_metric_scores): five waveform metrics + the centroid distance
 UMPY_SCORES = ["amp_score", "spatial_decay_score", "centroid_overlord_score", "centroid_dist",
                "waveform_score", "trajectory_score"]
-DUM_SCORE_WEIGHTS = {"similarity": 5, "centroid_dist": 1}
+DUM_SCORE_WEIGHTS = test.DUM_SCORE_WEIGHTS
 # Output folder of the previous, DeepUnitMatch-specific pipeline
 # (run_deep_unit_match_core: per-session-pair thresholds and Naive Bayes),
 # kept as one extra condition to check what unifying the pipelines changes.
 LEGACY_SUBFOLDER = "DUM_legacy"
 
 
-def dnn_similarity_score(sim_matrix):
-    """
-    DNN cosine similarity [-1, 1] -> [0, 1] score, (sim + 1) / 2.
-
-    Every UMPy score lives in [0, 1]: the Naive Bayes kernels are histograms
-    over [0, 1] (bayes_functions.get_parameter_kernels) and predictions snap
-    each value to the nearest bin. Raw negative similarities would be left out
-    of the kernels but scored as 0. The mapping is monotonic, so no
-    information is lost.
-    """
-    return (np.asarray(sim_matrix, dtype=float) + 1) / 2
+dnn_similarity_score = test.dnn_similarity_score
 
 
 def run_dum_core(sess, save_dir, model, label="DeepUnitMatch", niter=2, score_weights=None,

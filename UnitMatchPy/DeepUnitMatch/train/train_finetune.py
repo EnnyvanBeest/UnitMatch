@@ -11,9 +11,16 @@ from torch.utils.data import DataLoader
 from torch.utils.tensorboard import SummaryWriter
 from pathlib import Path
 
-from utils import metric
-from utils.losses import *
-from utils.npdataset import (
+import sys
+
+# Paper scripts also import this module as `train.train_finetune` with only DeepUnitMatch/ on
+# the path; make the DeepUnitMatch package itself importable in that case.
+if not (__package__ or "").startswith("DeepUnitMatch"):
+    sys.path.append(str(Path(__file__).resolve().parents[2]))
+
+from DeepUnitMatch.utils import metric
+from DeepUnitMatch.utils.losses import *
+from DeepUnitMatch.utils.npdataset import (
     NeuropixelsDataset_cortexlab,
     TrainExperimentBatchSampler,
     ValidationExperimentBatchSampler,
@@ -58,8 +65,8 @@ def make_session_loaders(dataset, batchsize, ckpt_folder):
             batch_sampler=ValidationExperimentBatchSampler(dataset, shuffle=True, experiments=val_sessions),
         )
     return train_loader, val_loader
-from utils.mymodel import *
-from testing.test import load_encoder_state, latest_checkpoint
+from DeepUnitMatch.utils.mymodel import *
+from DeepUnitMatch.testing.test import load_encoder_state, latest_checkpoint
 
 logger = logging.getLogger(__name__)
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")

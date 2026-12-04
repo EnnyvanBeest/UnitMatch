@@ -11,8 +11,8 @@ This repository contains:
 
 ## Versions
 
-- **UnitMatchPy version:** `3.6.1` (from `pyproject.toml`)
-- **DeepUnitMatch:** code lives under `DeepUnitMatch/` (see **DeepUnitMatch (DUM)** section)
+- **UnitMatchPy version:** `3.7.0` (from `pyproject.toml`)
+- **DeepUnitMatch:** code lives under `DeepUnitMatch/`, included in the package from 3.7.0 (see **Run DeepUnitMatch** below)
 
 ## System requirements
 
@@ -118,6 +118,8 @@ The GUI is an optional step to curate and explore UnitMatch outputs; see `Demo N
 
 To try the DeepUnitMatch version, start with:
 - `Demo Notebooks/DeepUnitMatch.ipynb`
+
+DeepUnitMatch and its pre-trained model are included in the package from version 3.7.0 (`from DeepUnitMatch.testing import test`). If you installed an editable copy before that, run `pip install -e .` again. If you get few matches, see the Troubleshooting section at the end of the notebook.
 
 It should take just a few minutes to run on a standard PC. 
 

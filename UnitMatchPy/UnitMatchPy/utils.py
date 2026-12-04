@@ -503,10 +503,8 @@ def curate_matches(matches_GUI, is_match, not_match, mode="and"):
     # add matches in IS Matches
     matches = np.unique(np.concatenate((matches, is_match), axis=0), axis=0)
     print(matches.shape)
-    # remove Matches in NotMatch
-    matches_tmp = np.concatenate((matches, not_match), axis=0)
-    matches_tmp, counts = np.unique(matches_tmp, return_counts=True, axis=0)
-    matches = matches_tmp[counts == 1]
+    # remove Matches in NotMatch (pairs that were not matches stay non-matches)
+    matches = matches[~isin_2d(matches, not_match)]
 
     return matches
 

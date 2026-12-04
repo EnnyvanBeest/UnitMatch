@@ -2,28 +2,49 @@ import os
 import sys
 from pathlib import Path
 
-# Ensure the DeepUnitMatch package root is on the path so `utils` is
-# importable regardless of the caller's working directory.
-sys.path.insert(0, str(Path(__file__).parent.parent))
+# Paper scripts also import this module as `testing.test` with only DeepUnitMatch/ on
+# the path; make the DeepUnitMatch package itself importable in that case.
+if not (__package__ or "").startswith("DeepUnitMatch"):
+    sys.path.append(str(Path(__file__).resolve().parents[2]))
 
-from utils.losses import clip_sim, CustomClipLoss, Projector
-from utils.npdataset import (
+from DeepUnitMatch.utils.losses import clip_sim
+from DeepUnitMatch.utils.npdataset import (
     NeuropixelsDataset_cortexlab,
     ValidationExperimentBatchSampler,
 )
-from utils.helpers import read_pos
+from DeepUnitMatch.utils.mymodel import SpatioTemporalCNN_V2
 import numpy as np
-from utils.mymodel import SpatioTemporalCNN_V2
 import torch
 from torch.utils.data import DataLoader
 from tqdm import tqdm
 import pandas as pd
 from sklearn.neighbors import KernelDensity
-import importlib
-from utils import helpers
+from DeepUnitMatch.utils import helpers
+from DeepUnitMatch.utils.helpers import *
+from DeepUnitMatch.utils.helpers import read_pos
 
-importlib.reload(helpers)
-from utils.helpers import *
+# DeepUnitMatch's matching settings. Matching runs through the UnitMatch
+# pipeline (UnitMatchPy.overlord.extract_metric_scores + Naive Bayes) with two
+# scores: the DNN similarity (dnn_similarity_score) and UnitMatch's centroid
+# distance. In the total score (thresholds, candidate pairs, drift correction)
+# the similarity is weighted 5:1 against the distance, the same ratio as
+# UnitMatch's five waveform metrics to its one centroid distance. The Naive
+# Bayes uses the two scores as its predictors, unweighted.
+DUM_SCORES = ["similarity", "centroid_dist"]
+DUM_SCORE_WEIGHTS = {"similarity": 5, "centroid_dist": 1}
+
+
+def dnn_similarity_score(sim_matrix):
+    """
+    DNN cosine similarity [-1, 1] -> [0, 1] score, (sim + 1) / 2.
+
+    Every UnitMatch score lives in [0, 1]: the Naive Bayes kernels are
+    histograms over [0, 1] (bayes_functions.get_parameter_kernels) and
+    predictions snap each value to the nearest bin. Raw negative similarities
+    would be left out of the kernels but scored as 0. The mapping is monotonic,
+    so no information is lost.
+    """
+    return (np.asarray(sim_matrix, dtype=float) + 1) / 2
 
 
 def _parse_unitmatch_good_units(unit_label_paths):
