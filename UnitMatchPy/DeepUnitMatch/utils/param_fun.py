@@ -100,10 +100,7 @@ def sort_good_channels(goodChannelMap, goodpos, n_xchannelpos=2):
     x_gaps = np.diff(unique_x_values)
     n_shanks = int(np.sum(x_gaps > 50)) + 1
     if n_unique_x != n_xchannelpos * n_shanks:
-        print(
-            f"Found {n_unique_x} unique x-axis positions across {n_shanks} shank(s); "
-            f"expected a multiple of {n_xchannelpos} ({n_xchannelpos * n_shanks})."
-        )
+        # reported once for all units by get_snippets (_column_layout_message)
         return [-1], [-1]
 
     # Group channels by x-column and sort each group by depth (z)
@@ -133,6 +130,27 @@ def sort_good_channels(goodChannelMap, goodpos, n_xchannelpos=2):
                 pos += 1
 
     return sorted_goodChannelMap, sorted_goodpos
+
+
+def _column_layout_message(ChannelPos, n_xchannelpos, n_failed, n_units):
+    """Explain why units were rejected by sort_good_channels' column check."""
+    unique_x = np.unique(ChannelPos[:, 0])
+    n_shanks = int(np.sum(np.diff(unique_x) > 50)) + 1
+    per_shank = len(unique_x) / n_shanks
+    per_shank = int(per_shank) if per_shank == int(per_shank) else round(per_shank, 1)
+    return (
+        f"{n_failed} of {n_units} units could not be preprocessed: the probe has "
+        f"{len(unique_x)} electrode column position(s) across {n_shanks} shank(s) "
+        f"({per_shank} per shank), but param['n_xchannelpos'] = {n_xchannelpos} "
+        f"columns per shank are expected around each unit.\n"
+        f"The bundled DeepUnitMatch model was trained on Neuropixels 2.0 recordings "
+        f"with both columns of each shank recorded (n_xchannelpos = 2). For other "
+        f"layouts (e.g. recording from only one column per shank) we recommend "
+        f"UnitMatch (UMPy). Alternatively, set param['n_xchannelpos'] = {per_shank}: "
+        f"preprocessing will then run, but the bundled model has not been validated "
+        f"on this layout, so check the matches carefully, or train a model on your "
+        f"own data with the same setting."
+    )
 
 
 def extract_Rwaveforms(waveform, ChannelPos, ChannelMap, param):
@@ -175,7 +193,15 @@ def extract_Rwaveforms(waveform, ChannelPos, ChannelMap, param):
     )
     if sorted_goodChannelMap[0] == -1 and sorted_goodpos[0] == -1:
         # we have a spike sorting error so need to 0 this recording
-        return np.array([-1, -1]), np.array([-1, -1]), [0], [0], np.zeros((1, 1, 1))
+        return (
+            np.array([-1, -1]),
+            np.array([-1, -1]),
+            [0],
+            [0],
+            np.zeros((1, 1, 1)),
+            np.zeros((RnChannels, 2)),
+            np.zeros(RnChannels, dtype=bool),
+        )
     Rwaveform = waveform[:, sorted_goodChannelMap, :]  # selecting the good channels
 
     ## this part is tricks to make the data proper for DNN training
@@ -206,12 +232,48 @@ def extract_Rwaveforms(waveform, ChannelPos, ChannelMap, param):
         constant_values=(NewGlobalMean, NewGlobalMean),
     )
 
-    return MaxSiteMean, MaxSitepos, sorted_goodChannelMap, sorted_goodpos, Rwaveform
+    # Per-channel position relative to the peak/max-amplitude channel (so it's
+    # translation-invariant to the unit's absolute depth on the probe), plus a
+    # validity mask marking which of the RnChannels slots are real recorded
+    # channels vs. padding. Padded slots get position (0, 0) -- harmless,
+    # since the model zeroes out the positional bias wherever valid=False.
+    RelChannelPos = sorted_goodpos - MaxSitepos
+    RelChannelPos = np.pad(
+        RelChannelPos,
+        ((pad_before, pad_after), (0, 0)),
+        "constant",
+        constant_values=0,
+    )
+    ChannelValid = np.zeros(RnChannels, dtype=bool)
+    ChannelValid[pad_before : pad_before + num_good_channels] = True
+
+    return (
+        MaxSiteMean,
+        MaxSitepos,
+        sorted_goodChannelMap,
+        sorted_goodpos,
+        Rwaveform,
+        RelChannelPos,
+        ChannelValid,
+    )
 
 
-def save_waveforms_hdf5(file_name, Rwaveform, MaxSitepos, session, save_path=None):
+def save_waveforms_hdf5(
+    file_name,
+    Rwaveform,
+    MaxSitepos,
+    session,
+    save_path=None,
+    channel_pos=None,
+    channel_valid=None,
+):
     """
     Saves the preprocessed, reduced waveform and the max site position as a HDF5 file.
+
+    channel_pos: (RnChannels, 2) position of each channel slot relative to
+    MaxSitepos, and channel_valid: (RnChannels,) bool marking real vs. padded
+    channel slots. Both optional so older callers still work; datasets that
+    load these files fall back to "no geometry" when the fields are absent.
     """
     processed_root = _resolve_processed_root(save_path)
     dest_directory = processed_root / str(session)
@@ -233,9 +295,53 @@ def save_waveforms_hdf5(file_name, Rwaveform, MaxSitepos, session, save_path=Non
         "waveform": Rwaveform,  # (60,30,2)
         "MaxSitepos": MaxSitepos,
     }
+    if channel_pos is not None:
+        new_data["ChannelPos"] = channel_pos
+    if channel_valid is not None:
+        new_data["ChannelValid"] = channel_valid
     with h5py.File(dest_path, "w") as f:
         for key, value in new_data.items():
             f.create_dataset(key, data=value)
+
+
+# Where the spike peaks in the waveforms the model was trained on (82 samples;
+# the snippet is the middle 60, so this is sample 29 of the snippet)
+MODEL_PEAK_SAMPLE = 40
+# peaks this close to MODEL_PEAK_SAMPLE (after the crop) are left as they are
+PEAK_TOLERANCE = 4
+
+
+def find_peak_sample(waveforms):
+    """
+    The sample at which the spikes of these units peak: the most common, over
+    units, of the time of the largest absolute value on the unit's largest
+    channel (waveform averaged over the two halves, linearly detrended).
+    Units with non-finite values, or peaking within 3 samples of either end
+    (no clear spike), are not counted. None if no unit is left.
+
+    waveforms: iterable of (n_timepoints, n_channels, n_repeats) arrays
+    """
+    peaks = []
+    for unit in waveforms:
+        mean = np.mean(unit, axis=2)
+        if not np.all(np.isfinite(mean)):
+            continue
+        mean = np.abs(detrend(mean, axis=0))
+        channel = np.argmax(mean.max(axis=0))
+        peak = int(np.argmax(mean[:, channel]))
+        if 3 <= peak < mean.shape[0] - 3:
+            peaks.append(peak)
+    return int(np.bincount(peaks).argmax()) if peaks else None
+
+
+def align_to_model(unit, peak_sample, n_time=82):
+    """
+    Shift a waveform in time (axis 0) to n_time samples with the sample
+    peak_sample at MODEL_PEAK_SAMPLE. Samples that the input does not have are
+    filled with its first / last value.
+    """
+    source = np.arange(n_time) - MODEL_PEAK_SAMPLE + peak_sample
+    return np.take(unit, np.clip(source, 0, unit.shape[0] - 1), axis=0)
 
 
 def get_snippets(
@@ -251,6 +357,12 @@ def get_snippets(
     - unit_ids: Optional original unit IDs (length n_units). If provided, snippet files are saved as
       Unit{unit_id}*_RawSpikes.npy so downstream inference can match UnitMatch ordering/labels.
     - save_path: Optional path to save the processed waveform files. If None, defaults to 'processed_waveforms' folder in current directory.
+
+    The model expects the spike to peak around sample MODEL_PEAK_SAMPLE of an
+    82-sample waveform. Waveforms that peak elsewhere (e.g. 61-sample
+    Kilosort 4 waveforms, peak at sample 20) are realigned here, with a warning;
+    the input array is not changed. param["dum_peak_sample"] sets the peak
+    sample of the input instead of estimating it from the waveforms.
     """
     # If this save path already contains outputs from a previous run, remove the entire
     # processed_waveforms folder so we don't mix sessions. This folder is generated by
@@ -287,6 +399,28 @@ def get_snippets(
 
     expected_n_time = params["nTime"]
     expected_n_channels = params["nChannels"]
+
+    # Realign if the spikes don't peak where the model expects them
+    peak_sample = params.get("dum_peak_sample")
+    if peak_sample is None:
+        peak_sample = find_peak_sample(waveforms)
+    realign = False
+    if peak_sample is not None:
+        crop_start = (expected_n_time - params["RnTime"]) // 2
+        offset = (peak_sample - crop_start) - (MODEL_PEAK_SAMPLE - (82 - params["RnTime"]) // 2)
+        realign = abs(offset) > PEAK_TOLERANCE
+    if realign:
+        n_missing = max(0, MODEL_PEAK_SAMPLE - peak_sample - 11) + max(
+            0, (71 - MODEL_PEAK_SAMPLE) - (expected_n_time - peak_sample)
+        )
+        print(
+            f"Warning: spikes peak at sample {peak_sample} of {expected_n_time}; the DeepUnitMatch model "
+            f"expects sample {MODEL_PEAK_SAMPLE} of 82. Realigning the network input"
+            + (f" ({n_missing} of its {params['RnTime']} samples are padded; extract 82-sample waveforms "
+               f"with the spike at sample {MODEL_PEAK_SAMPLE} to avoid this)." if n_missing else ".")
+        )
+        params["nTime"] = 82
+    n_column_failed = 0
     for i, unit in enumerate(waveforms):
         n_time, n_channels, n_repeats = unit.shape
         if (
@@ -298,6 +432,8 @@ def get_snippets(
                 f"Expected waveform shape to be ({expected_n_time},{expected_n_channels},2) - instead got {unit.shape}"
             )
             continue
+        if realign:
+            unit = align_to_model(unit, peak_sample)
         if np.any(np.isnan(unit)) or np.any(np.isinf(unit)):
             if not np.any(np.isnan(unit[:, :, 0])) and not np.any(
                 np.isinf(unit[:, :, 0])
@@ -309,6 +445,8 @@ def get_snippets(
                     sorted_goodChannelMap,
                     sorted_goodpos,
                     Rwaveform,
+                    RelChannelPos,
+                    ChannelValid,
                 ) = extract_Rwaveforms(unit, ChannelPos, ChannelMap, params)
             elif not np.any(np.isnan(unit[:, :, 1])) and not np.any(
                 np.isinf(unit[:, :, 1])
@@ -320,6 +458,8 @@ def get_snippets(
                     sorted_goodChannelMap,
                     sorted_goodpos,
                     Rwaveform,
+                    RelChannelPos,
+                    ChannelValid,
                 ) = extract_Rwaveforms(unit, ChannelPos, ChannelMap, params)
             else:
                 print(f"Corrupted data where unexpected in {i}th unit")
@@ -332,8 +472,14 @@ def get_snippets(
                 sorted_goodChannelMap,
                 sorted_goodpos,
                 Rwaveform,
+                RelChannelPos,
+                ChannelValid,
             ) = extract_Rwaveforms(unit, ChannelPos, ChannelMap, params)
 
+        if Rwaveform.shape == (1, 1, 1):
+            # rejected by sort_good_channels: wrong number of electrode columns
+            n_column_failed += 1
+            continue
         if Rwaveform.shape != (params["RnTime"], params["RnChannels"], 2):
             print(f"Incorrect shape for {i}th unit: {Rwaveform.shape}")
             continue
@@ -345,11 +491,21 @@ def get_snippets(
             MaxSitepos,
             session_id[i],
             save_path=save_path,
+            channel_pos=RelChannelPos,
+            channel_valid=ChannelValid,
         )
 
         processed_waveforms.append(Rwaveform)
         positions.append(MaxSitepos)
         kept_indices.append(i)
+
+    if n_column_failed:
+        message = _column_layout_message(
+            ChannelPos, params["n_xchannelpos"], n_column_failed, len(waveforms)
+        )
+        if not kept_indices:
+            raise ValueError(message)
+        print(f"Warning: {message}")
 
     return (
         np.array(processed_waveforms),

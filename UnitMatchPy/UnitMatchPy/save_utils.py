@@ -88,10 +88,10 @@ def make_match_table(
     # see if there is a curated list and if soo add it
     if matches_curated is not None:
         matches_curated_list = np.zeros((n_units, n_units))
-        for match in matches:
+        for match in np.asarray(matches_curated).astype(int):  # (n_matches, 2) unit pairs
             matches_curated_list[match[0], match[1]] = 1
 
-        matches_curated_list = np.reshape(matches_curated, (n_units * n_units)).astype(
+        matches_curated_list = np.reshape(matches_curated_list, (n_units * n_units)).astype(
             np.int8
         )
 
@@ -299,7 +299,7 @@ def save_to_output(
     matches_path = os.path.join(save_dir, "Matches")
     np.save(matches_path, matches)
 
-    if matches_curated != None:
+    if matches_curated is not None:
         matches_curated_path = os.path.join(save_dir, "Matches Currated")
         np.save(matches_curated_path, matches_curated)
 
@@ -313,7 +313,7 @@ def save_to_output(
             clus_info,
             param,
             UIDs=UIDs,
-            matches_curated=None,
+            matches_curated=matches_curated,
             functional_scores=functional_scores,
         )
         match_table_path = os.path.join(save_dir, "MatchTable.csv")
@@ -453,7 +453,7 @@ def save_to_output_seperate_CV(
     matches_path_cv21 = os.path.join(save_dir, "Matches CV21")
     np.save(matches_path_cv21, matches21)
 
-    if matches_curated != None:
+    if matches_curated is not None:
         MatchesCuratedPath = os.path.join(save_dir, "Matches Currated")
         np.save(MatchesCuratedPath, matches_curated)
 

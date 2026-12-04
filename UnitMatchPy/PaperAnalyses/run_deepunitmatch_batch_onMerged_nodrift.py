@@ -8,18 +8,14 @@
 # independent of the score-source questions the spatialonly/scoreswap batch
 # scripts explore.
 #
-# DUM_nodrift/: run_deep_unit_match_core(..., apply_drift_correction=False).
-# mf.drift_n_sessions is never called, so avg_centroid/avg_waveform_per_tp
-# stay exactly as extract_parameters produced them -- centroid_dist and every
-# downstream step use uncorrected waveforms. The drift-correction pre-pass
-# itself still runs (it also builds the supervised match/non-match labels the
-# final Bayes step needs, regardless of drift correction), only the actual
-# correction step is skipped.
-#
-# UMPy_nodrift/: run_umpy_core(..., niter=1). ov.extract_metric_scores' own
-# niter loop is what applies drift correction (niter=2 does one pass); niter=1
-# runs the loop once and skips it entirely, computing total_score/
-# candidate_pairs/scores_to_include from the raw, uncorrected waveforms.
+# DUM and UMPy share one matching pipeline, so drift correction is switched
+# off the same way for both:
+# DUM_nodrift/:  run_dum_core(..., niter=1)
+# UMPy_nodrift/: run_umpy_core(..., niter=1)
+# ov.extract_metric_scores' niter loop is what applies drift correction
+# (niter=2 does one pass); niter=1 runs the loop once and skips it entirely,
+# computing total_score/candidate_pairs/scores_to_include from the raw,
+# uncorrected waveforms.
 #
 # Each such folder sits alongside the DeepUnitMatch/ and UMPy/ subfolders that
 # run_deepunitmatch_batch_onMerged.py writes for the same dataset.
@@ -41,13 +37,14 @@ sys.path.insert(0, os.path.dirname(_HERE))
 sys.path.insert(0, os.path.join(_HERE, "DeepUnitMatch"))
 
 import batch_lock
+import pipeline_config as cfg
 import run_deepunitmatch_batch_onMerged as base_batch
 from DeepUnitMatch.testing import test
 
 # See batch_lock.sentinel_is_fresh() / run_deepunitmatch_batch_onMerged.py's
 # REDO_FROM_DATE for what this does. A dataset/condition combo is skipped once
 # its MatchingOverview.png exists and is at least this new.
-REDO_FROM_DATE = datetime.datetime(2026, 8, 22, 0, 0, 0)
+REDO_FROM_DATE = cfg.REDO_FROM_DATE  # see pipeline_config.py
 
 CONDITIONS = ("DUM_nodrift", "UMPy_nodrift")
 
@@ -143,19 +140,14 @@ def main():
                 continue
 
             if model is None and "DUM_nodrift" in pending:
-                print("Loading DeepUnitMatch model …")
-                model = test.load_trained_model(device=base_batch.DEVICE)
+                model = base_batch.load_dum_model()  # the paper model (pipeline_config.PAPER_MODEL_PATH)
 
             for condition in pending:
                 save_dir = get_nodrift_save_dir(merged_dir, condition)
                 try:
                     if condition == "DUM_nodrift":
-                        base_batch.run_deep_unit_match_core(
-                            sess,
-                            save_dir,
-                            model=model,
-                            label=condition,
-                            apply_drift_correction=False,
+                        base_batch.run_dum_core(
+                            sess, save_dir, model, label=condition, niter=1
                         )
                     else:
                         base_batch.run_umpy_core(

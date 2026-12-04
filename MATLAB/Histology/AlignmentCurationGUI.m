@@ -18,15 +18,21 @@ function fig = AlignmentCurationGUI(matFile, allenCCFPath, histoRoot)
 %                  <histoRoot>/<Mouse>/brainreg_output/downsampled_standard.tiff
 %
 % What the GUI shows:
-%   - Probe depth bar (left): area-coloured patches, draggable white boundary lines
+%   - Probe depth bar (left): area-coloured patches, draggable white boundary lines; with
+%     <SaveDir>\InsertionDepths.xlsx the brain surface expected from the noted insertion depth
+%     (magenta, +-300 um band; dotted: the other probe's note), and a red title if the aligned
+%     surface is > 500 um away from it
 %   - Coronal + Sagittal brain slices: probe track overlaid, coloured by area
 %     Uses per-mouse brainreg histology when available, falls back to Allen CCF atlas
 %   - Functional features panel (right, only when AlignmentFeatures was saved)
 %
 % Interactions:
 %   Drag boundary lines  - reassign areas at probe depth transitions
-%   Shift slider         - rigid up/down offset to all depths (µm)
+%   Shift slider         - rigid up/down offset to all depths (µm); extends by 500 µm when released at an end
 %   Scale slider         - stretch/compress probe depth range around midpoint
+%   Selected shank only  - shift/scale move only the selected shank
+%   Extend track to tip  - continue the selected shank's track below its traced end along its
+%                          direction, with the atlas regions, down to the tip (saved: TrackExtendedUm)
 %   Reset button         - restore automated alignment
 %   Accept & Save        - write updated Depth2Area + ManuallyCurated=true
 %   Flag for Review      - write ManuallyCurated=false + FlaggedForReview=true
@@ -66,6 +72,13 @@ if isfield(raw,'AlignmentFeatures') && ~isempty(raw.AlignmentFeatures)
         AlignmentFeatures = AF(:);   % ensure column cell
     end
 end
+% New format (alignatlasdata_constrained): features are structs with their own probe depths, and
+% Depth2Area has the position of each track point (TrackPosUm): boundary moves then shift/stretch
+% the histology instead of relabelling rows, and tip/surface/stretch can be shown.
+newFeatures = ~isempty(AlignmentFeatures) && isstruct(AlignmentFeatures{1});
+hasTrack    = ismember('TrackPosUm', D2A.Properties.VariableNames);
+AlignFit    = [];
+if isfield(raw,'AlignmentFit'), AlignFit = raw.AlignmentFit; end
 clear raw
 
 % Infer mouse name from path structure:  .../SaveDir/<Mouse>/<Date>/<Probe>/
@@ -73,6 +86,14 @@ clear raw
 parts = strsplit(matDir, filesep);
 mouseName = '';
 if numel(parts) >= 3, mouseName = parts{end-2}; end
+% Insertion depth noted during the experiment (SaveDir\InsertionDepths.xlsx: Mouse, Date, Probe0 and
+% Probe1 depth in um; imprecise, a few 100 um): drawn as the expected brain surface on the probe
+NotedDepth = NaN; NotedOther = NaN;
+if numel(parts) >= 4
+    [NotedDepth, NotedOther] = local_notedDepth(fullfile(strjoin(parts(1:end-3), filesep), 'InsertionDepths.xlsx'), ...
+        mouseName, parts{end-1}, parts{end});
+end
+NotedTolUm = 500; % aligned surface further than this from the noted one: warn
 
 %% ── Load Allen CCF annotation volume ─────────────────────────────────────────
 av = []; avSz = [0 0 0]; atlasCmap = []; st = [];
@@ -113,7 +134,8 @@ useAtlas     = ~isempty(av);
 
 %% ── Mutable state ────────────────────────────────────────────────────────────
 boundaries    = computeBoundaries(D2A);  % per-shank cell array of boundary structs
-dragState     = struct('active',false,'shankIdx',0,'boundaryIdx',0);
+boundaries_orig = {};                    % boundary depths at the start of a drag
+dragState     = struct('active',false,'shankIdx',0,'boundaryIdx',0,'origDepth',NaN);
 lastShift     = 0;    % tracks cumulative slider shift so changes are incremental
 lastScale     = 1.0;  % tracks cumulative slider scale
 allShanks     = unique(D2A.Shank);
@@ -123,8 +145,13 @@ brainZoom     = 0.25;            % 1 = full slice view; <1 = zoomed in around pr
 
 %% ── Build figure ─────────────────────────────────────────────────────────────
 % hasFeatures is true only if at least one shank has a non-empty numeric matrix
+% Font sizes of the plot panels (pt)
+fsTiny = 8;  % small labels (depth of a boundary above the view, boundary names next to the features)
+fsSmall = 9; % area names, tip/surface/track end, feature names
+fsAxes = 10; % axes of the probe and features panels
+fsSlice = 11; % axes of the brain panels
 hasFeatures = ~isempty(AlignmentFeatures) && ...
-    any(cellfun(@(c) isnumeric(c) && ~isempty(c), AlignmentFeatures));
+    any(cellfun(@(c) (isnumeric(c) && ~isempty(c)) || isstruct(c), AlignmentFeatures));
 nRightCols  = 2 + hasFeatures;  % coronal + sagittal [+ features]
 nCols       = 1 + nRightCols;
 
@@ -141,23 +168,26 @@ outerG = uigridlayout(fig, [2, nCols], ...
     'ColumnWidth', colWidths, ...
     'Padding', [4 4 4 4], 'ColumnSpacing', 5, 'RowSpacing', 4);
 
+% The plot panels share one container with fixed margins (layoutAxes), so their plot areas have
+% identical top and bottom: the depth axes of probe, brain (along the probe) and features line up
+% whatever the tick labels below them
+axPanel = uipanel(outerG, 'BorderType','none', 'AutoResizeChildren','off');
+axPanel.Layout.Row = 1; axPanel.Layout.Column = [1 nCols];
+
 % ── Probe depth bar ──────────────────────────────────────────────────────────
-axProbe = uiaxes(outerG);
-axProbe.Layout.Row = 1; axProbe.Layout.Column = 1;
+axProbe = uiaxes(axPanel);
 hold(axProbe,'on');
-set(axProbe, 'YDir','normal', 'XTick',[], 'Box','off', 'FontSize',8);
+set(axProbe, 'YDir','normal', 'XTick',[], 'Box','off', 'FontSize',fsAxes);
 title(axProbe, 'Probe  —  drag boundary lines here');
 ylabel(axProbe, 'Depth on probe (µm)');
 
 % ── Brain slice axes ─────────────────────────────────────────────────────────
-axCoronal = uiaxes(outerG);
-axCoronal.Layout.Row = 1; axCoronal.Layout.Column = 2;
+axCoronal = uiaxes(axPanel);
 hold(axCoronal,'on'); axis(axCoronal,'image');
 set(axCoronal, 'YDir','reverse', 'XTickLabel',{}, 'YTickLabel',{});
 title(axCoronal,'Coronal'); xlabel(axCoronal,'ML'); ylabel(axCoronal,'DV');
 
-axSagittal = uiaxes(outerG);
-axSagittal.Layout.Row = 1; axSagittal.Layout.Column = 3;
+axSagittal = uiaxes(axPanel);
 hold(axSagittal,'on'); axis(axSagittal,'image');
 set(axSagittal, 'YDir','reverse', 'XTickLabel',{}, 'YTickLabel',{});
 title(axSagittal,'Sagittal'); xlabel(axSagittal,'AP'); ylabel(axSagittal,'DV');
@@ -165,13 +195,16 @@ title(axSagittal,'Sagittal'); xlabel(axSagittal,'AP'); ylabel(axSagittal,'DV');
 % ── Features axis (optional) ─────────────────────────────────────────────────
 axFeat = [];
 if hasFeatures
-    axFeat = uiaxes(outerG);
-    axFeat.Layout.Row = 1; axFeat.Layout.Column = 4;
+    axFeat = uiaxes(axPanel);
     hold(axFeat,'on');
-    set(axFeat, 'YDir','normal', 'FontSize',8);
+    set(axFeat, 'YDir','normal', 'FontSize',fsAxes);
     title(axFeat,'Functional features');
     xlabel(axFeat,'Feature'); ylabel(axFeat,'Depth (µm)');
 end
+plotAxes = [{axProbe, axCoronal, axSagittal} repmat({axFeat}, 1, hasFeatures)];
+colWeights = [0.65 ones(1, nRightCols)];
+axPanel.SizeChangedFcn = @(~,~) layoutAxes();
+layoutAxes();
 
 %% ── Control panel ────────────────────────────────────────────────────────────
 % Layout: 2 rows × 11 cols
@@ -205,23 +238,41 @@ lblShank.Layout.Row = [1 2]; lblShank.Layout.Column = 5;
 shankItems = arrayfun(@(s) sprintf('S%d',s), allShanks, 'UniformOutput',false);
 ddShank = uidropdown(ctrlG, 'Items',shankItems, 'Value',shankItems{1}, ...
     'ValueChangedFcn',@onShankChanged, 'Enable', matlab.lang.OnOffSwitchState(numel(allShanks)>1));
-ddShank.Layout.Row = [1 2]; ddShank.Layout.Column = 6;
+ddShank.Layout.Row = 1; ddShank.Layout.Column = 6;
+% Shift/scale only the selected shank (e.g. a shank whose histology track is off)
+cbShankOnly = uicheckbox(ctrlG, 'Text','Selected shank only', 'Value',false, ...
+    'ValueChangedFcn',@(~,~) resetSliders(), 'Enable', matlab.lang.OnOffSwitchState(numel(allShanks)>1), ...
+    'Tooltip','Shift and scale move only the selected shank');
+cbShankOnly.Layout.Row = 2; cbShankOnly.Layout.Column = [5 6];
 
 % Atlas overlay alpha slider (only shown when both histology and atlas are available)
 lblAtlas = uilabel(ctrlG, 'Text','Atlas:', 'HorizontalAlignment','right', 'FontWeight','bold');
-lblAtlas.Layout.Row = [1 2]; lblAtlas.Layout.Column = 7;
+lblAtlas.Layout.Row = 1; lblAtlas.Layout.Column = 7;
 canOverlay = useHistology && useAtlas;
 slAtlas = uislider(ctrlG, 'Limits',[0 0.8], 'Value', 0.4 * canOverlay, ...
     'MajorTicks',[0 0.4 0.8], 'ValueChangedFcn',@onAtlasAlphaChanged, ...
     'Enable', matlab.lang.OnOffSwitchState(canOverlay));
-slAtlas.Layout.Row = [1 2]; slAtlas.Layout.Column = 8;
+slAtlas.Layout.Row = 1; slAtlas.Layout.Column = 8;
+% Extend the selected shank's track below its traced end (e.g. the track faded in the histology),
+% along its direction with the atlas regions, down to the probe tip as aligned now
+btnExtend = uibutton(ctrlG, 'Text','Extend track to tip (atlas)', 'ButtonPushedFcn',@onExtendTrack, ...
+    'Enable', matlab.lang.OnOffSwitchState(hasTrack && useAtlas && ~isempty(st)), ...
+    'Tooltip','Add atlas regions below the traced track end of the selected shank, along the track, down to the tip');
+btnExtend.Layout.Row = 2; btnExtend.Layout.Column = [7 8];
+extendedUm = zeros(1, numel(allShanks)); % track added per shank (um), saved as TrackExtendedUm
 
 % Brain view zoom
 lblZoom = uilabel(ctrlG, 'Text','View:', 'HorizontalAlignment','right', 'FontWeight','bold');
-lblZoom.Layout.Row = [1 2]; lblZoom.Layout.Column = 9;
+lblZoom.Layout.Row = 1; lblZoom.Layout.Column = 9;
 slZoom = uislider(ctrlG, 'Limits',[0.05 1.0], 'Value',0.25, ...
     'MajorTicks',[0.05 0.25 0.5 0.75 1.0], 'ValueChangedFcn',@onZoomChanged);
-slZoom.Layout.Row = [1 2]; slZoom.Layout.Column = 10;
+slZoom.Layout.Row = 1; slZoom.Layout.Column = 10;
+% Brain panels on the probe depth axis: the histology resampled along the track, so the y axis
+% equals the probe column and the features panel
+cbAlong = uicheckbox(ctrlG, 'Text','Brain on probe depth axis', 'Value',true, ...
+    'ValueChangedFcn',@(~,~) drawSlices(), ...
+    'Tooltip','Show the brain resampled along the track: y = depth on the probe (follows shift/scale/drag)');
+cbAlong.Layout.Row = 2; cbAlong.Layout.Column = [9 10];
 
 % Buttons (row 1)
 btnReset = uibutton(ctrlG, 'Text','Reset', ...
@@ -245,7 +296,29 @@ else
 end
 lblStatus = uilabel(ctrlG, 'Text',initStatus, 'WordWrap','on', ...
     'HorizontalAlignment','left', 'FontSize',8, 'FontColor',[0.35 0.35 0.35]);
-lblStatus.Layout.Row = 2; lblStatus.Layout.Column = [11 13];
+lblStatus.Layout.Row = 2; lblStatus.Layout.Column = [12 13];
+
+% Start from: the automatic alignment, its global fit (no local warp) or an alternative global fit
+if wasCurated || wasFlagged, startItems = {'Saved curation'}; else, startItems = {'Automatic alignment'}; end
+if hasTrack && ismember('BaselineDepth', D2A.Properties.VariableNames)
+    startItems{end+1} = 'Global fit (no warp)';
+end
+if hasTrack && ~isempty(AlignFit) && isfield(AlignFit,'Alternatives')
+    for ai_ = 1:numel(AlignFit.Alternatives)
+        startItems{end+1} = sprintf('Alternative %d: scale %.2f, offset %.0f (r %.2f)', ai_, ...
+            AlignFit.Alternatives(ai_).Scale, AlignFit.Alternatives(ai_).Offset, AlignFit.Alternatives(ai_).Corr); %#ok<AGROW>
+        if isfield(AlignFit.Alternatives,'Components') && isfield(AlignFit,'ComponentNames')
+            % parts of the score: activity first, then each landmark (e.g. 'act 0.31, ripple -, RF 0.12')
+            cn = regexprep(AlignFit.ComponentNames, {'^activity$','^LFP ripple events$','^RF \(sig\. receptive field\)$','^mpep: '}, {'act','ripple','RF',''});
+            cv = AlignFit.Alternatives(ai_).Components;
+            parts = arrayfun(@(j) sprintf('%s %s', cn{j}, local_num(cv(j))), 1:numel(cv), 'Uni', 0);
+            startItems{end} = [startItems{end} ' | ' strjoin(parts, ', ')];
+        end
+    end
+end
+ddStart = uidropdown(ctrlG, 'Items',startItems, 'Value',startItems{1}, 'ValueChangedFcn',@onStartChanged, ...
+    'Tooltip','Start from another fit (resets manual changes)', 'Enable', matlab.lang.OnOffSwitchState(numel(startItems)>1));
+ddStart.Layout.Row = 2; ddStart.Layout.Column = 11;
 
 %% ── Initial draw ─────────────────────────────────────────────────────────────
 drawAll();
@@ -253,6 +326,21 @@ drawAll();
 %% ════════════════════════════════════════════════════════════════════════════
 %  NESTED FUNCTIONS
 %% ════════════════════════════════════════════════════════════════════════════
+
+    % ── Plot areas: same top and bottom for all panels ────────────────────────
+    function layoutAxes()
+        pp = getpixelposition(axPanel);
+        W = pp(3); H = pp(4);
+        mLeft = 60; mRight = 12; mBottom = 120; mTop = 28; % room for tick labels, (rotated) x labels, titles
+        colW = W * colWeights / sum(colWeights);
+        x0 = [0 cumsum(colW(1:end-1))];
+        for ai = 1:numel(plotAxes)
+            mR = mRight;
+            if hasFeatures && ai == numel(plotAxes), mR = 90; end % boundary names right of the features
+            plotAxes{ai}.PositionConstraint = 'innerposition';
+            plotAxes{ai}.InnerPosition = [x0(ai) + mLeft, mBottom, max(colW(ai) - mLeft - mR, 20), max(H - mBottom - mTop, 20)];
+        end
+    end
 
     % ── Draw all panels ───────────────────────────────────────────────────────
     function drawAll()
@@ -268,6 +356,7 @@ drawAll();
 
         shanks = unique(D2A.Shank);
         nS  = numel(shanks);
+        surfOff = 0; % largest distance between the aligned and the noted surface (um)
         gap = 0.05;
         sw  = (1 - gap*(nS+1)) / nS;
 
@@ -312,15 +401,57 @@ drawAll();
                     txtCol = [0 0 0];   % dark text on light background
                 end
                 segLabel = getParentAreaLocal(D2A.Area{idx(find(inSeg,1))});
+                % Stretch of this area relative to the shank's overall scale (track points are evenly
+                % spaced): squeezed/stretched areas in red
+                if hasTrack && sum(inSeg) >= 3
+                    rel = segmentStretch(idx(inSeg), idx);
+                    segLabel = sprintf('%s x%.2f', segLabel, rel);
+                    if rel < 0.67 || rel > 1.5, txtCol = [1 0.1 0.1]; end
+                end
                 text(axProbe, xMid, (yLo + yHi)/2, segLabel, ...
-                    'FontSize', 7, 'FontWeight', 'bold', 'Color', txtCol, ...
+                    'FontSize', fsSmall, 'FontWeight', 'bold', 'Color', txtCol, ...
                     'VerticalAlignment', 'middle', 'HorizontalAlignment', 'center', ...
                     'Clipping', 'on', 'HitTest', 'off');
             end
 
+            % Geometry markers (new format): probe tip (fixed), track end and brain surface as aligned now.
+            % The track end should coincide with the tip; the surface should lie above the probe sites
+            % that were in the brain.
+            if hasTrack && newFeatures && si <= numel(AlignmentFeatures) && isstruct(AlignmentFeatures{si})
+                AFs = AlignmentFeatures{si};
+                if isfield(AFs,'TipDepth')
+                    plot(axProbe, [x0 x1], [AFs.TipDepth AFs.TipDepth], '--', 'Color',[0 0.6 0], 'LineWidth',2, 'HitTest','off');
+                    text(axProbe, x1, AFs.TipDepth, ' tip', 'Color',[0 0.5 0], 'FontSize',fsSmall, 'HitTest','off', 'Clipping','off');
+                end
+                trackEnd = trackPosToDepth(idx, 0);
+                plot(axProbe, xMid, trackEnd, 'v', 'Color',[0.8 0 0], 'MarkerFaceColor',[0.8 0 0], 'MarkerSize',7, 'HitTest','off');
+                text(axProbe, x0, trackEnd, 'track end ', 'Color',[0.8 0 0], 'FontSize',fsSmall, 'HorizontalAlignment','right', 'HitTest','off', 'Clipping','off');
+                if isfield(AFs,'SurfaceTrackPos')
+                    surf = trackPosToDepth(idx, AFs.SurfaceTrackPos);
+                    if isfield(AFs,'SiteRange'), topShown = AFs.SiteRange(2) + 250; else, topShown = max(depths_s) + 60; end
+                    if surf <= topShown
+                        plot(axProbe, [x0 x1], [surf surf], '-', 'Color',[0.2 0.2 1], 'LineWidth',2, 'HitTest','off');
+                        text(axProbe, x1, surf, ' surface', 'Color',[0.2 0.2 1], 'FontSize',fsSmall, 'HitTest','off', 'Clipping','off');
+                    else
+                        text(axProbe, xMid, topShown - 20 - 15*mod(si,2), sprintf('surf. %.0f\\uparrow', surf), ...
+                            'Color',[0.2 0.2 1], 'FontSize',fsTiny, 'HorizontalAlignment','center', 'HitTest','off', 'Clipping','off');
+                    end
+                    if ~isnan(NotedDepth) && isfield(AFs,'TipDepth')
+                        surfOff = max(surfOff, abs(surf - (AFs.TipDepth + NotedDepth)));
+                    end
+                end
+                % Noted insertion depth: expected surface (tip + noted depth), with its imprecision
+                if ~isnan(NotedDepth) && isfield(AFs,'TipDepth')
+                    drawNotedSurface(x0, x1, xMid, si, AFs.TipDepth + NotedDepth, 'noted surface', [0.85 0 0.85], '--');
+                end
+                if ~isnan(NotedOther) && NotedOther ~= NotedDepth && isfield(AFs,'TipDepth')
+                    drawNotedSurface(x0, x1, xMid, si, AFs.TipDepth + NotedOther, 'other probe''s note', [0.55 0.3 0.55], ':');
+                end
+            end
+
             % Shank label above column
             text(axProbe, xMid, max(depths_s)+30, sprintf('S%d',shk), ...
-                'HorizontalAlignment','center', 'FontSize',7, 'FontWeight','bold', ...
+                'HorizontalAlignment','center', 'FontSize',fsSmall, 'FontWeight','bold', ...
                 'HitTest','off');
 
             % Boundary lines with labels
@@ -340,8 +471,15 @@ drawAll();
             end
         end
 
-        set(axProbe, 'XLim',[0 1], 'YLim', ...
-            [min(D2A.Depth)-30, max(D2A.Depth)+60]);
+        yLo_ = min(D2A.Depth) - 30; yHi_ = max(D2A.Depth) + 60;
+        if newFeatures && isfield(AlignmentFeatures{1},'SiteRange')
+            % The table holds the whole track: show the recorded range with some margin (and the tip)
+            yLo_ = min(AlignmentFeatures{1}.SiteRange(1), AlignmentFeatures{1}.TipDepth) - 60;
+            yHi_ = AlignmentFeatures{1}.SiteRange(2) + 250;
+        elseif newFeatures && isfield(AlignmentFeatures{1},'TipDepth')
+            yLo_ = min(yLo_, AlignmentFeatures{1}.TipDepth - 60); % keep the tip in view
+        end
+        set(axProbe, 'XLim',[0 1], 'YLim', [yLo_, yHi_]);
 
         % Highlight the shank whose track is shown in the brain slices
         % (drawn last so the yellow box is always on top)
@@ -355,12 +493,37 @@ drawAll();
                 'Color',[1 1 0], 'LineWidth',2.5, 'HitTest','off', 'PickableParts','none');
         end
 
-        title(axProbe, sprintf('Probe  shift=%.0fµm  scale=%.2fx  —  drag boundaries here', ...
-            slShift.Value, slScale.Value));
+        ttl = sprintf('Probe  shift=%.0fµm  scale=%.2fx  —  drag boundaries here', slShift.Value, slScale.Value);
+        if surfOff > NotedTolUm
+            title(axProbe, {ttl, sprintf('Surface %.0f µm from the noted insertion depth (%.0f µm)', surfOff, NotedDepth)}, 'Color',[0.8 0 0]);
+        elseif ~isnan(NotedDepth)
+            title(axProbe, {ttl, sprintf('Noted insertion depth %.0f µm', NotedDepth)}, 'Color',[0 0 0]);
+        else
+            title(axProbe, ttl, 'Color',[0 0 0]);
+        end
+    end
+
+    % Expected brain surface from a noted insertion depth: a line with a band of +-300 um (the notes
+    % can be off by a few 100 um); above the shown range only an arrow with its depth
+    function drawNotedSurface(x0, x1, xMid, si, d, lbl, col, ls)
+        yl = axProbe.YLim;
+        if newFeatures && isfield(AlignmentFeatures{1},'SiteRange'), yTop = AlignmentFeatures{1}.SiteRange(2) + 250; else, yTop = yl(2); end
+        if d <= yTop
+            patch(axProbe, [x0 x1 x1 x0], [d-300 d-300 min(d+300,yTop) min(d+300,yTop)], col, ...
+                'FaceAlpha',0.12, 'EdgeColor','none', 'HitTest','off', 'PickableParts','none');
+            plot(axProbe, [x0 x1], [d d], ls, 'Color',col, 'LineWidth',2, 'HitTest','off', 'PickableParts','none');
+            text(axProbe, x0, d, [lbl ' '], 'Color',col, 'FontSize',fsSmall, 'HorizontalAlignment','right', 'HitTest','off', 'Clipping','off');
+        else
+            text(axProbe, xMid, yTop - 50 - 15*mod(si,2), sprintf('%s %.0f\\uparrow', lbl, d), ...
+                'Color',col, 'FontSize',fsTiny, 'HorizontalAlignment','center', 'HitTest','off', 'Clipping','off');
+        end
     end
 
     % ── Brain slices ──────────────────────────────────────────────────────────
     function drawSlices()
+        if cbAlong.Value, drawAlongProbe(); return; end
+        % limits from the along-probe view would otherwise persist
+        set([axCoronal axSagittal], 'XLimMode','auto', 'YLimMode','auto', 'FontSize',fsSlice);
         % Use the selected shank's coordinates to centre the slices.
         shankMask = D2A.Shank == selectedShank;
         coords    = D2A.Coordinates(shankMask, :);
@@ -372,17 +535,25 @@ drawAll();
         if ~any(valid), return; end
         medCoord = median(coords(valid,:), 1);   % [AP DV ML] in µm
 
-        % Track overlay shows only the selected shank
+        % Track overlay shows only the selected shank: the whole track thin, the stretch with
+        % recording sites (under the current alignment) thick, so shifting/scaling moves the probe
         selSi = find(allShanks == selectedShank, 1);
-        tc = buildTrackVox(D2A(shankMask,:), useHistology, hVol, avSz);
-
-        % Boundary brain-space positions (interpolated along probe track)
-        bnd_s = boundaries{selSi};
-        bm    = buildBoundaryVox(D2A(shankMask,:), bnd_s.depths, useHistology, hVol, avSz);
-        % Probe entry (top) and tip (bottom) as extent markers on the brain plots
         shankDepths_vm = D2A.Depth(shankMask);
-        bm_extent = buildBoundaryVox(D2A(shankMask,:), ...
-            [min(shankDepths_vm); max(shankDepths_vm)], useHistology, hVol, avSz);
+        siteRange = [min(shankDepths_vm) max(shankDepths_vm)];
+        if newFeatures && selSi <= numel(AlignmentFeatures) && isfield(AlignmentFeatures{selSi},'SiteRange')
+            siteRange = AlignmentFeatures{selSi}.SiteRange;
+        end
+        recMask = shankMask & D2A.Depth >= siteRange(1) & D2A.Depth <= siteRange(2);
+        tc    = buildTrackVox(D2A(shankMask,:), useHistology, hVol, avSz);
+        tcRec = [];
+        if any(recMask), tcRec = buildTrackVox(D2A(recMask,:), useHistology, hVol, avSz); end
+
+        % Boundary brain-space positions (interpolated along probe track), within the recorded range
+        bnd_s = boundaries{selSi};
+        bndIn = bnd_s.depths(bnd_s.depths >= siteRange(1) - 50 & bnd_s.depths <= siteRange(2) + 50);
+        bm    = buildBoundaryVox(D2A(shankMask,:), bndIn, useHistology, hVol, avSz);
+        % Lowest and highest recording site as extent markers on the brain plots
+        bm_extent = buildBoundaryVox(D2A(shankMask,:), siteRange(:), useHistology, hVol, avSz);
 
         % ── Coronal slice (y=DV, x=ML) ───────────────────────────────────────
         cla(axCoronal);
@@ -406,8 +577,12 @@ drawAll();
         end
         hold(axCoronal,'on');
         if ~isempty(tc)
-            scatter(axCoronal, tc.ml, tc.dv, 20, tc.colors, 'filled', ...
-                'MarkerFaceAlpha',0.85, 'HitTest','off');
+            scatter(axCoronal, tc.ml, tc.dv, 6, tc.colors, 'filled', ...
+                'MarkerFaceAlpha',0.5, 'HitTest','off');
+        end
+        if ~isempty(tcRec)
+            scatter(axCoronal, tcRec.ml, tcRec.dv, 28, tcRec.colors, 'filled', ...
+                'MarkerFaceAlpha',0.9, 'MarkerEdgeColor','k', 'HitTest','off');
         end
         if ~isempty(bm)
             xl_c = axCoronal.XLim;
@@ -457,8 +632,12 @@ drawAll();
         end
         hold(axSagittal,'on');
         if ~isempty(tc)
-            scatter(axSagittal, tc.ap, tc.dv, 20, tc.colors, 'filled', ...
-                'MarkerFaceAlpha',0.85, 'HitTest','off');
+            scatter(axSagittal, tc.ap, tc.dv, 6, tc.colors, 'filled', ...
+                'MarkerFaceAlpha',0.5, 'HitTest','off');
+        end
+        if ~isempty(tcRec)
+            scatter(axSagittal, tcRec.ap, tcRec.dv, 28, tcRec.colors, 'filled', ...
+                'MarkerFaceAlpha',0.9, 'MarkerEdgeColor','k', 'HitTest','off');
         end
         if ~isempty(bm)
             xl_s = axSagittal.XLim;
@@ -486,6 +665,98 @@ drawAll();
         if brainZoom < 1 && ~isempty(tc)
             applySliceZoom(axSagittal, median(double(tc.ap)), median(double(tc.dv)));
         end
+    end
+
+    % ── Brain along the probe: y = depth on the probe ─────────────────────────
+    % Each row is sampled at the track point that the current alignment puts at that probe depth
+    % (beyond the track ends: continued along the track direction), x = distance from the track
+    % in the coronal (ML) or sagittal (AP) direction. Area boundaries, recorded range and the
+    % anatomy line up with the probe column and the features panel.
+    function drawAlongProbe()
+        shankMask = D2A.Shank == selectedShank;
+        Dsh = D2A(shankMask,:);
+        [dK, cK] = trackCurve(Dsh);
+        if numel(dK) < 2, return; end
+        yl = axProbe.YLim;
+        dG = (yl(1):10:yl(2))';
+        C = zeros(numel(dG),3);
+        for k = 1:3
+            c = interp1(dK, cK(:,k), dG, 'linear');
+            pf = polyfit(dK, cK(:,k), 1); % track direction (atlas um per probe um)
+            lo = dG < dK(1); hi = dG > dK(end);
+            c(lo) = cK(1,k) + pf(1)*(dG(lo) - dK(1));
+            c(hi) = cK(end,k) + pf(1)*(dG(hi) - dK(end));
+            C(:,k) = c;
+        end
+        halfW = 4000*brainZoom;
+        if useHistology, stepX = hVol.voxSize_um; else, stepX = 10; end
+        xG = -halfW:stepX:halfW;
+
+        selSi = find(allShanks == selectedShank, 1);
+        siteRange = [min(Dsh.Depth) max(Dsh.Depth)];
+        if newFeatures && selSi <= numel(AlignmentFeatures) && isfield(AlignmentFeatures{selSi},'SiteRange')
+            siteRange = AlignmentFeatures{selSi}.SiteRange;
+        end
+        bnd_s = boundaries{selSi};
+        bndIn = bnd_s.depths(bnd_s.depths >= siteRange(1) - 50 & bnd_s.depths <= siteRange(2) + 50);
+        v = ~any(isnan(Dsh.Coordinates), 2);
+        tc = buildTrackVox(Dsh, useHistology, hVol, avSz);
+        dTrack = Dsh.Depth(v);
+        rec = dTrack >= siteRange(1) & dTrack <= siteRange(2);
+
+        axs = {axCoronal, axSagittal};
+        names = {'Coronal', 'Sagittal'};
+        xlab = {'ML from track (µm, L→R)', 'AP from track (µm)'};
+        for p = 1:2
+            ax = axs{p};
+            cla(ax); hold(ax,'on');
+            AP = repmat(C(:,1), 1, numel(xG)); DV = repmat(C(:,2), 1, numel(xG)); ML = repmat(C(:,3), 1, numel(xG));
+            if p == 1, ML = ML - xG; else, AP = AP + xG; end % same orientation as the slices
+            if useHistology
+                raw_ = local_sampleVol(hVol.volR, hVol.voxSize_um, DV, ML, AP);
+                bg = local_norm(raw_); bg(isnan(raw_)) = 0; % outside the volume: black
+                imagesc(ax, xG, dG, bg);
+                colormap(ax, gray(256)); clim(ax, [0 1]);
+                alphaA = atlasAlpha;
+            else
+                alphaA = 1;
+            end
+            if useAtlas && alphaA > 0
+                ids = local_sampleVol(av, 10, AP, DV, ML); ids(isnan(ids)) = 0;
+                hi_ = image(ax, 'XData',xG([1 end]), 'YData',dG([1 end]), 'CData',ind2rgb(ids + 1, atlasCmap));
+                hi_.AlphaData = alphaA * double(ids > 0);
+                hi_.HitTest = 'off'; hi_.PickableParts = 'none';
+            end
+            % track: whole track thin, recorded stretch thick (colours as the probe column)
+            if ~isempty(tc)
+                scatter(ax, zeros(sum(~rec),1), dTrack(~rec), 6, tc.colors(~rec,:), 'filled', ...
+                    'MarkerFaceAlpha',0.5, 'HitTest','off');
+                scatter(ax, zeros(sum(rec),1), dTrack(rec), 28, tc.colors(rec,:), 'filled', ...
+                    'MarkerFaceAlpha',0.9, 'MarkerEdgeColor','k', 'HitTest','off');
+            end
+            for b = bndIn(:)'
+                plot(ax, xG([1 end]), [b b], 'w--', 'LineWidth',1.5, 'HitTest','off', 'PickableParts','none');
+            end
+            for b = siteRange(:)'
+                plot(ax, xG([1 end]), [b b], 'w:', 'LineWidth',1.5, 'HitTest','off', 'PickableParts','none');
+            end
+            axis(ax, 'normal');
+            set(ax, 'YDir','normal', 'YLim',yl, 'XLim',xG([1 end]), ...
+                'XTickLabelMode','auto', 'YTickLabelMode','auto', 'FontSize',fsAxes);
+            title(ax, sprintf('%s, along the probe  (S%d)', names{p}, selectedShank));
+            xlabel(ax, xlab{p}); ylabel(ax, 'Depth on probe (µm)');
+        end
+    end
+
+    % Track coordinates as a function of (current) probe depth: sorted, unique depths
+    function [depths, coords] = trackCurve(D2A_shank)
+        coords = D2A_shank.Coordinates;
+        depths = D2A_shank.Depth;
+        valid  = ~any(isnan(coords), 2);
+        [depths, sOrd] = sort(depths(valid));
+        coords = coords(valid,:); coords = coords(sOrd,:);
+        [depths, ~, uIdx] = unique(depths, 'stable');
+        coords = cell2mat(arrayfun(@(u) mean(coords(uIdx == u,:), 1), (1:numel(depths))', 'Uni', 0));
     end
 
     % ── Brain slice zoom helper ───────────────────────────────────────────────
@@ -544,6 +815,59 @@ drawAll();
         end
         F = AlignmentFeatures{selSi};
 
+        if isstruct(F)
+            % New format: features at their own probe depths. They do not move with the histology,
+            % so a mismatch between ephys and histology stays visible while aligning.
+            V = double(F.Values);
+            cMin = min(V,[],1,'omitnan'); cRng = max(V,[],1,'omitnan') - cMin; cRng(cRng < eps) = 1;
+            % Fractions of units (tuning landmarks: RF, locked, responsive) on a fixed 0-1 scale, so a
+            % low fraction stays dark; the other features per column from their min to max
+            isFrac = startsWith(F.Names(:)', 'tuning: ');
+            cMin(isFrac) = 0; cRng(isFrac) = 1;
+            V = (V - cMin) ./ cRng;
+            imagesc(axFeat, 1:size(V,2), F.Depth, V);
+            set(axFeat, 'YDir','normal');
+            colormap(axFeat, hot);
+            xl_f = [0.5, size(V,2) + 0.5];
+            short = regexprep(F.Names, {'^LFP: ','log10 ','good units per bin','mean amplitude','neighbour correlation','ripple events per min',' \d.*Hz$', ...
+                '^tuning: ','^mpep: ','RF \(sig\. receptive field\)','locked to grating TF','locked to sound modulation',' responsive$'}, ...
+                {'','','units','amplitude','nb corr','ripple ev','','','','RF','TF locked','AM locked',' resp'});
+            xTk = 1:size(V,2); xLb = short;
+            hold(axFeat, 'on');
+            % CSD images (ripple-triggered, visually evoked) next to the features: depth x time,
+            % sinks blue, sources red (in noise SDs), dotted line at the event/stimulus onset
+            if isfield(F,'CSD')
+                for ci = 1:numel(F.CSD)
+                    c = F.CSD(ci);
+                    x1 = size(V,2) + 0.8 + (ci-1)*3.3; x2 = x1 + 3;
+                    image(axFeat, 'XData',[x1 x2], 'YData',c.Depth([1 end]), 'CData',local_csdRGB(c.CSD), 'HitTest','off', 'PickableParts','none');
+                    x0 = x1 + (0 - c.t(1))/(c.t(end) - c.t(1))*(x2 - x1);
+                    plot(axFeat, [x0 x0], c.Depth([1 end]), 'k:', 'LineWidth',1, 'HitTest','off');
+                    xTk(end+1) = (x1 + x2)/2; xLb{end+1} = c.Name; %#ok<AGROW>
+                    xl_f(2) = x2 + 0.5;
+                end
+            end
+            set(axFeat, 'YLim', axProbe.YLim, 'XLim', xl_f, 'XTick', xTk, 'XTickLabel', xLb, 'XTickLabelRotation', 60, 'FontSize', fsSmall);
+            bnd_f = boundaries{selSi};
+            for bi = 1:numel(bnd_f.depths)
+                bd = bnd_f.depths(bi);
+                plot(axFeat, xl_f, [bd bd], '-', 'Color','k', 'LineWidth',4, 'HitTest','off', 'PickableParts','none');
+                plot(axFeat, xl_f, [bd bd], 'c-', 'LineWidth',1.5, 'HitTest','off', 'PickableParts','none');
+                text(axFeat, xl_f(2), bd, sprintf('  %s | %s', bnd_f.parentBelow{bi}, bnd_f.parentAbove{bi}), ...
+                    'FontSize',fsTiny, 'Color','k', 'VerticalAlignment','middle', 'HitTest','off', 'Clipping','off');
+            end
+            if isfield(F,'TipDepth')
+                plot(axFeat, xl_f, [F.TipDepth F.TipDepth], '--', 'Color',[0 0.6 0], 'LineWidth',2, 'HitTest','off');
+            end
+            ylabel(axFeat,'Depth on probe (µm)');
+            title(axFeat, sprintf('Ephys features at their recorded depths  (S%d)', selectedShank));
+            return
+        end
+
+        % Old format: features were stored per histology row, so they are drawn at the
+        % histology's (aligned) depths and move with it - not suited to judge the alignment
+        lblStatus.Text = 'Old alignment file: features move with the histology (not at their recorded depths).';
+
         % Validate: must be a non-empty numeric matrix
         if ~isnumeric(F) || isempty(F)
             text(axFeat, 0.5, 0.5, 'No features for this shank', ...
@@ -597,7 +921,7 @@ drawAll();
                 'HitTest','off', 'PickableParts','none');
             text(axFeat, xl_f(2), bd, ...
                 sprintf('  %s | %s', bnd_f.parentBelow{bi}, bnd_f.parentAbove{bi}), ...
-                'FontSize',6, 'Color','w', 'FontWeight','bold', ...
+                'FontSize',fsTiny, 'Color','w', 'FontWeight','bold', ...
                 'VerticalAlignment','middle', 'HitTest','off', 'Clipping','off');
         end
 
@@ -612,14 +936,13 @@ drawAll();
     % In uifigures, axProbe.CurrentPoint is not reliably updated inside
     % WindowButton* callbacks, so we transform fig.CurrentPoint manually.
     function [cx, cy, inside] = figPtToAxProbe()
-        axPos   = getpixelposition(axProbe, true); % [left bottom w h] in fig pixels
-        figPx = fig.CurrentPoint;               % [x y] in figure pixels (from bottom-left)
-        ti    = axProbe.TightInset;              % [left bottom right top] in pixels
-        % Map into the inner data area so the transform is accurate at all depths
-        innerLeft   = axPos(1) + ti(1);
-        innerBottom = axPos(2) + ti(2);
-        innerW      = axPos(3) - ti(1) - ti(3);
-        innerH      = axPos(4) - ti(2) - ti(4);
+        pp    = getpixelposition(axPanel, true); % panel [left bottom w h] in fig pixels
+        ip    = axProbe.InnerPosition;           % plot area within the panel (pixels, set by layoutAxes)
+        figPx = fig.CurrentPoint;                % [x y] in figure pixels (from bottom-left)
+        innerLeft   = pp(1) + ip(1);
+        innerBottom = pp(2) + ip(2);
+        innerW      = ip(3);
+        innerH      = ip(4);
         px = figPx(1) - innerLeft;
         py = figPx(2) - innerBottom;
         xl = axProbe.XLim;
@@ -652,6 +975,8 @@ drawAll();
             dragState.active      = true;
             dragState.shankIdx    = si;
             dragState.boundaryIdx = bi;
+            dragState.origDepth   = bnd.depths(bi);
+            boundaries_orig       = cellfun(@(b) b.depths, boundaries, 'UniformOutput', false);
             fig.Pointer           = 'crosshair';
         end
     end
@@ -711,6 +1036,17 @@ drawAll();
         dragState.active = false;
         fig.Pointer = 'arrow';
 
+        if hasTrack
+            % New format: stretch the histology between the neighbouring boundaries (labels stay);
+            % only this shank (shanks are 250 µm apart and have their own anatomy)
+            D2A        = warpBoundaryMove(D2A, si, dragState.origDepth, newDepth);
+            boundaries = computeBoundaries(D2A);
+            drawAll();
+            lblStatus.Text = sprintf('Boundary moved (histology stretched).  %s', ...
+                char(datetime('now','Format','HH:mm:ss')));
+            return
+        end
+
         % Commit: reassign area labels for the selected shank
         D2A        = applyBoundaryMove(D2A, si, bi, newDepth);
         boundaries = computeBoundaries(D2A);
@@ -739,7 +1075,65 @@ drawAll();
     function onShankChanged(~,~)
         % Parse selected shank number from dropdown label (e.g. 'S2' → 2)
         selectedShank = sscanf(ddShank.Value, 'S%d');
+        if cbShankOnly.Value, resetSliders(); end % the sliders now act on this shank
         drawAll();   % redraw everything: probe bar (yellow box) + slices
+    end
+
+    function resetSliders()
+        % Sliders back to neutral: shifts/scales already applied are kept (they are incremental)
+        lastShift = 0; lastScale = 1.0; slShift.Value = 0; slScale.Value = 1.0;
+    end
+
+    function rows = sliderRows()
+        % Rows moved by the shift and scale sliders
+        if cbShankOnly.Value, rows = D2A.Shank == selectedShank; else, rows = true(height(D2A),1); end
+    end
+
+    function onExtendTrack(~,~)
+        % Continue the selected shank's track below its traced end, straight along the track
+        % direction (from its lowest 1 mm), with the atlas region of each point, down to the tip
+        si = find(allShanks == selectedShank, 1);
+        rows = find(D2A.Shank == selectedShank);
+        [tp, o] = sort(D2A.TrackPosUm(rows)); rows = rows(o);
+        tip = -Inf;
+        if newFeatures && si <= numel(AlignmentFeatures) && isfield(AlignmentFeatures{si},'TipDepth')
+            tip = AlignmentFeatures{si}.TipDepth;
+        end
+        if isinf(tip), tip = min(D2A.Depth); end
+        endDepth = trackPosToDepth(rows, tp(1));
+        lowRows = rows(tp <= tp(1) + 1000);
+        cf = polyfit(D2A.TrackPosUm(lowRows), D2A.Depth(lowRows), 1); % depth per track um (local scale)
+        if endDepth - tip < 20 || cf(1) <= 0
+            lblStatus.Text = sprintf('S%d: the track already reaches the tip.', selectedShank); return
+        end
+        c = D2A.Coordinates(lowRows,:); tpl = D2A.TrackPosUm(lowRows);
+        u = [tpl ones(numel(tpl),1)] \ c; u = u(1,:); % coordinates per track um (upwards)
+        step = median(diff(tp)); if ~(step > 0), step = 10; end
+        newPos = tp(1) - (step:step:(endDepth - tip)/cf(1) + step)';
+        newC = D2A.Coordinates(rows(1),:) + (newPos - tp(1)) * u;
+        vox = round(newC/10);
+        ok = all(vox >= 1 & vox <= avSz, 2);
+        v = zeros(numel(newPos),1);
+        v(ok) = double(av(sub2ind(avSz, vox(ok,1), vox(ok,2), vox(ok,3))));
+        inBrain = v > 1 & v <= height(st); % 0/1: outside the brain
+        if ~any(inBrain)
+            lblStatus.Text = sprintf('S%d: no brain below the track end.', selectedShank); return
+        end
+        n = sum(inBrain); vi = v(inBrain);
+        New = D2A(repmat(rows(1), n, 1), :);
+        New.TrackPosUm  = newPos(inBrain);
+        New.Depth       = endDepth + (New.TrackPosUm - tp(1)) * cf(1);
+        New.Coordinates = newC(inBrain,:);
+        New.Area        = st.acronym(vi);
+        New.Color       = arrayfun(@(r) local_getHex(st, r), vi, 'Uni', 0);
+        if ismember('BaselineDepth', D2A.Properties.VariableNames), New.BaselineDepth = New.Depth; end
+        if ismember('WarpUm', D2A.Properties.VariableNames), New.WarpUm(:) = 0; end
+        D2A = sortrows([D2A; New], {'Shank','Depth'});
+        extendedUm(si) = extendedUm(si) + tp(1) - min(New.TrackPosUm);
+        boundaries = computeBoundaries(D2A);
+        drawAll();
+        lblStatus.Text = sprintf('S%d: track extended by %.0f µm (atlas: %s).', selectedShank, ...
+            tp(1) - min(New.TrackPosUm), strjoin(unique(cellfun(@getParentAreaLocal, New.Area, 'Uni', 0), 'stable'), ', '));
     end
 
     function onAtlasAlphaChanged(~,~)
@@ -757,7 +1151,13 @@ drawAll();
         newShift = slShift.Value;
         delta    = newShift - lastShift;
         lastShift = newShift;
-        D2A.Depth  = D2A.Depth + delta;
+        % Released at an end of the slider: extend its range by 500 um on both sides
+        if newShift <= slShift.Limits(1) || newShift >= slShift.Limits(2)
+            slShift.Limits = slShift.Limits + [-500 500];
+            slShift.MajorTicks = linspace(slShift.Limits(1), slShift.Limits(2), 5);
+        end
+        rows = sliderRows();
+        D2A.Depth(rows) = D2A.Depth(rows) + delta;
         boundaries = computeBoundaries(D2A);
         drawAll();
     end
@@ -768,23 +1168,38 @@ drawAll();
         if abs(lastScale) < 1e-9, return; end
         ratio    = newScale / lastScale;
         lastScale = newScale;
-        mid       = mean([min(D2A.Depth), max(D2A.Depth)]);
-        D2A.Depth  = mid + (D2A.Depth - mid) * ratio;
+        rows      = sliderRows();
+        mid       = mean([min(D2A.Depth(rows)), max(D2A.Depth(rows))]);
+        D2A.Depth(rows) = mid + (D2A.Depth(rows) - mid) * ratio;
         boundaries = computeBoundaries(D2A);
         drawAll();
+    end
+
+    function onStartChanged(~,~)
+        % Replace the current alignment by the chosen fit (manual changes are discarded)
+        k = find(strcmp(startItems, ddStart.Value), 1);
+        D2A = D2A_orig;
+        if k == 2 && ismember('BaselineDepth', D2A.Properties.VariableNames)
+            D2A.Depth = D2A.BaselineDepth;
+        elseif k >= 3
+            alt = AlignFit.Alternatives(k-2);
+            D2A.Depth = alt.Scale * D2A.TrackPosUm + alt.Offset;
+        end
+        resetSliders(); extendedUm(:) = 0;
+        boundaries = computeBoundaries(D2A);
+        drawAll();
+        lblStatus.Text = sprintf('Started from: %s', ddStart.Value);
     end
 
     %% ── Button callbacks ─────────────────────────────────────────────────────
 
     function onReset(~,~)
         D2A        = D2A_orig;
-        lastShift  = 0;
-        lastScale  = 1.0;
-        slShift.Value = 0;
-        slScale.Value = 1.0;
+        resetSliders(); extendedUm(:) = 0;
+        ddStart.Value = startItems{1};
         boundaries = computeBoundaries(D2A);
         drawAll();
-        lblStatus.Text = 'Reset to automated alignment.';
+        lblStatus.Text = sprintf('Reset to: %s.', startItems{1});
     end
 
     function onAccept(~,~)
@@ -807,9 +1222,80 @@ drawAll();
         FlaggedForReview = flagged;
         CurationNotes    = notes;
         CurationDate     = char(datetime('now','Format','yyyy-MM-dd HH:mm:ss'));
+        CurationStartedFrom = ddStart.Value;
+        CurationVersion  = 2 * hasTrack + 1 * ~hasTrack; % 2: features at recorded depths, histology stretched
+        TrackExtendedUm  = extendedUm; % per shank: track added below the traced end from the atlas (um)
         save(matFile, 'Depth2Area','ManuallyCurated','FlaggedForReview', ...
-            'CurationNotes','CurationDate', '-append');
+            'CurationNotes','CurationDate','CurationStartedFrom','CurationVersion','TrackExtendedUm', '-append');
         fprintf('AlignmentCurationGUI: saved to %s\n', matFile);
+        saveSVG();
+    end
+
+    function saveSVG()
+        % The plot panels as they are on screen, as a vector .svg next to the .mat (for figures):
+        % uifigures cannot be printed, so the axes are copied into a hidden figure of the same size
+        [fp, fn] = fileparts(matFile);
+        svgFile = fullfile(fp, [fn '_Curation.svg']);
+        try
+            pp = getpixelposition(axPanel);
+            f = figure('Visible','off', 'Color','w', 'Units','pixels', 'Position',[0 0 pp(3) pp(4)], ...
+                'PaperPositionMode','auto', 'InvertHardcopy','off');
+            cleanup = onCleanup(@() close(f));
+            for ai = 1:numel(plotAxes)
+                copyobj(plotAxes{ai}, f);
+            end
+            % Editable text in the .svg: MATLAB writes all text as outlines if any text uses TeX or
+            % has a character outside Latin-1 (e.g. an arrow), so those are replaced (µ stays)
+            for t = findall(f, 'Type','text')'
+                s = regexprep(t.String, {'\\uparrow|\x2191','\\downarrow|\x2193','\x2192','\x2190','\xD7','\x2014|\x2013'}, ...
+                    {'^','v','->','<-','x','-'});
+                s = regexprep(s, '[^\x00-\xFF]', '');
+                set(t, 'Interpreter','none', 'String',s);
+            end
+            set(findall(f, '-property','TickLabelInterpreter'), 'TickLabelInterpreter','none');
+            set(findall(f, '-property','FontName'), 'FontName','Arial');
+            print(f, svgFile, '-dsvg', '-vector');
+            fprintf('AlignmentCurationGUI: figure saved to %s\n', svgFile);
+        catch ME
+            warning('AlignmentCurationGUI:svg', 'No .svg saved: %s', ME.message);
+        end
+    end
+
+    %% ── Track helpers (new format: TrackPosUm per row) ───────────────────────
+
+    function rel = segmentStretch(rowsSeg, rowsShank)
+        % Depth per track distance of a segment, relative to the whole shank (1 = same scale)
+        segRatio = range(D2A.Depth(rowsSeg)) / max(range(D2A.TrackPosUm(rowsSeg)), eps);
+        allRatio = range(D2A.Depth(rowsShank)) / max(range(D2A.TrackPosUm(rowsShank)), eps);
+        rel = segRatio / max(allRatio, eps);
+    end
+
+    function d = trackPosToDepth(rowsShank, pos)
+        % Depth of a track position under the current alignment: linear fit to the nearest track
+        % points (extrapolates beyond the recorded range with the local scale)
+        tp = D2A.TrackPosUm(rowsShank); dp = D2A.Depth(rowsShank);
+        [~, o] = sort(abs(tp - pos));
+        o = o(1:min(15, numel(o)));
+        if range(tp(o)) < eps, d = mean(dp(o)); return; end
+        c = polyfit(tp(o), dp(o), 1);
+        d = polyval(c, pos);
+    end
+
+    function D2A_out = warpBoundaryMove(D2A_in, si, origDepth, newDepth)
+        % Move one boundary of shank si from origDepth to newDepth by stretching the histology
+        % (track points) between the neighbouring boundaries; area labels do not change.
+        D2A_out = D2A_in;
+        shanks  = unique(D2A_in.Shank);
+        rows    = find(D2A_in.Shank == shanks(si));
+        dep     = D2A_in.Depth(rows);
+        bndD    = sort(boundaries_orig{si});
+        lo = max([bndD(bndD < origDepth - eps); min(dep) - 1]);
+        hi = min([bndD(bndD > origDepth + eps); max(dep) + 1]);
+        below = dep > lo & dep <= origDepth;
+        above = dep > origDepth & dep < hi;
+        dep(below) = lo + (dep(below) - lo) * (newDepth - lo) / max(origDepth - lo, eps);
+        dep(above) = newDepth + (dep(above) - origDepth) * (hi - newDepth) / max(hi - origDepth, eps);
+        D2A_out.Depth(rows) = dep;
     end
 
     %% ── Boundary helpers ─────────────────────────────────────────────────────
@@ -1177,6 +1663,57 @@ if isfield(s, field)
     val = s.(field);
 else
     val = default;
+end
+end
+
+function out = local_sampleVol(V, vs, c1, c2, c3)
+% Nearest-voxel values of volume V (voxel size vs um) at coordinates c1/c2/c3 (um along V's
+% dimensions 1/2/3, as the track coordinates: index = round(coord/vs)); NaN outside the volume
+sz = size(V);
+i1 = round(c1/vs); i2 = round(c2/vs); i3 = round(c3/vs);
+ok = i1 >= 1 & i1 <= sz(1) & i2 >= 1 & i2 <= sz(2) & i3 >= 1 & i3 <= sz(3);
+out = nan(size(c1));
+out(ok) = double(V(sub2ind(sz(1:3), i1(ok), i2(ok), i3(ok))));
+end
+
+function rgb = local_csdRGB(M)
+% CSD (in noise SDs) as RGB: sinks (negative) blue, sources red, white 0 or unknown; scaled to the
+% 99th percentile of |CSD| (at least 3 SD)
+s = max(3, prctile(abs(M(:)), 99));
+v = max(-1, min(1, M/s)); v(isnan(M)) = 0; % (min/max ignore NaN: test M itself)
+R = ones(size(v)); G = ones(size(v)); B = ones(size(v));
+R(v < 0) = 1 + v(v < 0); G(v < 0) = 1 + v(v < 0);
+G(v > 0) = 1 - v(v > 0); B(v > 0) = 1 - v(v > 0);
+rgb = cat(3, R, G, B);
+end
+
+function s = local_num(x)
+% Correlation as text; '-' for a landmark that was not used
+if isnan(x), s = '-'; else, s = sprintf('%.2f', x); end
+end
+
+function [d, dOther] = local_notedDepth(xlsxFile, mouse, dateStr, probe)
+% Noted insertion depth (um) of this probe and of the other probe that day, from a sheet with
+% columns Mouse (only on a mouse's first row), Date, Probe0 depth, Probe1 depth. NaN if not noted.
+d = NaN; dOther = NaN;
+if ~exist(xlsxFile,'file'), return; end
+pr = sscanf(lower(probe), 'probe%d');
+if isempty(pr) || pr > 1, return; end
+try
+    T = readtable(xlsxFile, 'VariableNamingRule','preserve');
+    m = string(T{:,1}); m(ismissing(m)) = "";
+    for i = 2:numel(m), if m(i) == "", m(i) = m(i-1); end, end
+    dt = T{:,2}; if ~isdatetime(dt), dt = datetime(string(dt)); end
+    want = datetime(dateStr, 'InputFormat','yyyy-MM-dd');
+    row = find(m == string(mouse) & dt == want, 1);
+    if isempty(row) % e.g. a year typo in the notes
+        row = find(m == string(mouse) & month(dt) == month(want) & day(dt) == day(want), 1);
+    end
+    if isempty(row), return; end
+    v = double(T{row, 3:4});
+    d = v(pr + 1); dOther = v(2 - pr);
+catch ME
+    warning('AlignmentCurationGUI:Notes', 'Could not read %s: %s', xlsxFile, ME.message)
 end
 end
 

@@ -9,6 +9,12 @@ DateOpt = cellfun(@(X) {X.name},DateOpt,'UniformOutput',0);
 
 RemoveOldCopies = 1;
 Redo = 0; % Redo generally
+% Fill missing only: run UnitMatch just for recordings that are in no existing UnitMatch run (never
+% run, crashed or empty folder). Existing runs and their UniqueIDs are left untouched (nothing is
+% removed); new units get UniqueIDs after the highest existing one of that mouse, in a free IMRO_<n>
+% folder. Downstream, only the added recordings need (re)processing.
+if ~isfield(PipelineParams,'UnitMatchFillMissingOnly'), PipelineParams.UnitMatchFillMissingOnly = 0; end
+FillMissingOnly = PipelineParams.UnitMatchFillMissingOnly;
 LogError = {}; % Keep track of which runs didn't work
 if ~exist('PipelineParamsOri','var')
     PipelineParamsOri = PipelineParams;
@@ -101,19 +107,39 @@ for midx = 1:length(MiceOpt)
 
     if ~isempty(UnitMatchExist)
         MouseAllDone = 1;
-    else 
+    else
         MouseAllDone = 0;
+    end
+    % Fill missing only: keep every existing run; note which Kilosort folders they cover and the
+    % highest UniqueID used for this mouse
+    CoveredKS = {}; MaxUIDExisting = 0;
+    if FillMissingOnly
+        for id = 1:numel(UnitMatchExist)
+            tmpUM = load(fullfile(UnitMatchExist(id).folder,UnitMatchExist(id).name),'UMparam','UniqueIDConversion');
+            CoveredKS = [CoveredKS, tmpUM.UMparam.KSDir(:)']; %#ok<AGROW>
+            if isfield(tmpUM,'UniqueIDConversion') && ~isempty(tmpUM.UniqueIDConversion.UniqueID)
+                MaxUIDExisting = max(MaxUIDExisting, max(tmpUM.UniqueIDConversion.UniqueID));
+            end
+        end
+        MissingKS = AllKiloSortPaths(~ismember(lower(AllKiloSortPaths),lower(CoveredKS)));
+        fprintf('%s: %d of %d recordings not in a UnitMatch run (new UniqueIDs from %d)\n',MiceOpt{midx},numel(MissingKS),numel(AllKiloSortPaths),MaxUIDExisting+1)
+        if isempty(MissingKS)
+            continue
+        end
+        UnitMatchExist = UnitMatchExist([]); MouseAllDone = 0; % nothing removed below
     end
     for id = 1:numel(UnitMatchExist)
         if RemoveOldCopies && (UnitMatchExist(id).date<FromDate || Redo)
-            delete(fullfile(UnitMatchExist(id).folder,'**'))
-            rmdir(UnitMatchExist(id).folder)
+            rmdir(UnitMatchExist(id).folder,'s') % folder with all its contents
             MouseAllDone = 0;
         elseif any(cellfun(@(X) UnitMatchExist(id).date<=datetime(X),KSDates)) %Any new data since running this?
+            % NB: UniqueIDs are assigned anew; results saved with the old IDs must be recomputed
             if RemoveOldCopies
-                delete(fullfile(UnitMatchExist(id).folder,'**'))
-                rmdir(UnitMatchExist(id).folder)
+                rmdir(UnitMatchExist(id).folder,'s')
             end
+            MouseAllDone = 0;
+        elseif ~exist(fullfile(UnitMatchExist(id).folder,'VennFunctionalScores.bmp'),'file') % Functional scores not computed (e.g. crashed before)
+            disp([MiceOpt{midx} ': no functional scores in ' UnitMatchExist(id).folder])
             MouseAllDone = 0;
         end
     end
@@ -172,6 +198,7 @@ for midx = 1:length(MiceOpt)
     ORIParams = PipelineParams; % RESET
 
     StartUID = 1; % To continue UIDs over an entire dataset (per mouse)
+    if FillMissingOnly, StartUID = MaxUIDExisting + 1; end
 
     %% Run UnitMatch
     for runid = 1:nRuns
@@ -197,6 +224,25 @@ for midx = 1:length(MiceOpt)
                 % it)
             end
 
+            if FillMissingOnly
+                % only runs whose recordings are all missing; never write into an existing run's folder
+                isCov = ismember(lower(PipelineParams.KSDir),lower(CoveredKS));
+                if any(isCov)
+                    if ~all(isCov) % (chronic) adding days to an existing run would renumber its units
+                        fprintf('Fill missing: %s not added - its run already exists for other recordings (redo that run to include it)\n', ...
+                            strjoin(PipelineParams.KSDir(~isCov),'; '))
+                    end
+                    continue
+                end
+                if exist(fullfile(PipelineParams.SaveDir,'UnitMatch','UnitMatch.mat'),'file')
+                    [ParentDir,~] = fileparts(PipelineParams.SaveDir);
+                    Used = dir(fullfile(ParentDir,'IMRO_*'));
+                    Used = cellfun(@(X) str2double(strrep(X,'IMRO_','')),{Used.name});
+                    PipelineParams.SaveDir = fullfile(ParentDir,['IMRO_' num2str(max([Used nRuns])+1)]);
+                end
+                fprintf('Fill missing: UnitMatch for %s -> %s\n',strjoin(PipelineParams.KSDir,'; '),PipelineParams.SaveDir)
+            end
+
             %% Prepare personal save/directory and decompressed data paths
             PipelineParams.SaveDir = fullfile(PipelineParams.SaveDir ,'UnitMatch');
 
@@ -209,8 +255,8 @@ for midx = 1:length(MiceOpt)
                     PipelineParams.AllDecompPaths = cellfun(@(X) fullfile(PipelineParams.tmpdatafolder, strrep(X.name, 'cbin', 'bin')), PipelineParams.RawDataPaths, 'Uni', 0);
                 end
             else
-                allDecompPaths_dirs = arrayfun(@(X) dir(Params.RawDataPaths{X}), 1:length(Params.RawDataPaths), 'Uni', 0);
-                PipelineParams.AllDecompPaths = arrayfun(@(X) fullfile(Params.tmpdatafolder, strrep(allDecompPaths_dirs{X}.name, 'cbin', 'bin')), 1:length(allDecompPaths_dirs), 'Uni', 0);
+                allDecompPaths_dirs = arrayfun(@(X) dir(PipelineParams.RawDataPaths{X}), 1:length(PipelineParams.RawDataPaths), 'Uni', 0);
+                PipelineParams.AllDecompPaths = arrayfun(@(X) fullfile(PipelineParams.tmpdatafolder, strrep(allDecompPaths_dirs{X}.name, 'cbin', 'bin')), 1:length(allDecompPaths_dirs), 'Uni', 0);
             end
 
             %% Load other (Default) parameters
@@ -273,6 +319,26 @@ for midx = 1:length(MiceOpt)
                     disp(['Couldn''t do Quality metrics for ' MiceOpt{midx}])
                 end
             
+            elseif ~isempty(UnitMatchExist)
+                % Not run again, but functional scores may be missing (e.g. crashed before)
+                if ~exist(fullfile(UMparam.SaveDir,'VennFunctionalScores.bmp'),'file')
+                    disp(['Functional scores missing for ' UMparam.SaveDir ', computing...'])
+                    ComputeFunctionalScores(UMparam.SaveDir,1)
+                    % Steps after functional scores were skipped as well
+                    if UMparam.AssignUniqueID % Sanity check
+                        summaryMatchingPlots(UMparam.SaveDir,{'UID1Liberal','UID1','UID1Conservative'},1,0)
+                    end
+                    try
+                        QualityMetricsROCs(UMparam.SaveDir);
+                    catch ME
+                        disp(['Couldn''t do Quality metrics for ' MiceOpt{midx}])
+                    end
+                end
+                % Not run again: continue the UniqueID numbering after this run's IDs
+                tmpUID = load(fullfile(UnitMatchExist.folder,UnitMatchExist.name),'UniqueIDConversion');
+                if isfield(tmpUID,'UniqueIDConversion') && ~isempty(tmpUID.UniqueIDConversion.UniqueID)
+                    StartUID = max(StartUID, max(tmpUID.UniqueIDConversion.UniqueID)+1);
+                end
             % else
             %     % Get clusinfo
             %     clusinfo = getClusinfo(UMparam.KSDir);
@@ -294,12 +360,14 @@ for midx = 1:length(MiceOpt)
             disp(['Preprocessed data for ' MiceOpt{midx} ' run  ' num2str(runid) '/' num2str(nRuns)])
             close all
         catch ME
-            keyboard
-            disp([MiceOpt{midx} ' run  ' num2str(runid) '/' num2str(nRuns) ' crashed... continue with others'])
-            LogError = {LogError{:} [MiceOpt{midx} '_run' num2str(runid)]};
+            disp([MiceOpt{midx} ' run  ' num2str(runid) '/' num2str(nRuns) ' crashed (' ME.message ')... continue with others'])
+            LogError = {LogError{:} [MiceOpt{midx} '_run' num2str(runid) ': ' ME.message]};
         end
 
 
     end
+end
+if ~isempty(LogError)
+    warning('RunUnitMatchAllDataPerMouse:Errors','UnitMatch failed for:\n%s',strjoin(LogError,newline))
 end
 %

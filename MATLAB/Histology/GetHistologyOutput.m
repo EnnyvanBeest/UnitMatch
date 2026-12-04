@@ -1,7 +1,10 @@
 histodone=0;
 histoflag = 0;
+HistoReason = ''; % why there is no alignment (histoflag 0), for MainHistology's run log
+HistoWarnings = {}; % warnings while aligning, idem
 Depth2Area = [];
 AlignmentFeatures = [];
+DepthIsRaw = false; % Depth2Area in the depth of the recordings it was fitted on (see the area assignment below)
 removenoise = 0;
 AllenCCFPath = fullfile(GithubDir,'allenCCF');
 if ~exist(fullfile(SaveDir,MiceOpt{midx},thisdate,thisprobe))
@@ -15,6 +18,7 @@ if ~isempty(tmphistfile) && ~NewHistologyNeeded
     tmpfile = load(fullfile(tmphistfile.folder,tmphistfile.name));
     try
         Depth2Area = tmpfile.Depth2Area;
+        DepthIsRaw = isfield(tmpfile,'DepthIsRaw') && tmpfile.DepthIsRaw;
         histodone=1;
         disp('Data already aligned to histology')
         histoflag=1;
@@ -23,6 +27,7 @@ if ~isempty(tmphistfile) && ~NewHistologyNeeded
     end
 end
 if ~histodone %Just in case it's not done yet
+    myKsDirAll = cellstr(myKsDir); % all recordings, for the raw files of the LFP features below
     if iscell(myKsDir)
         myKsDir = myKsDir{1};
     end
@@ -58,13 +63,14 @@ if ~histodone %Just in case it's not done yet
             if isempty(histofile)
                 disp('No channel locations known yet, do histology first')
                 histoflag=0;
+                HistoReason = 'no probe track: no channel_locations.json or track .csv (Kilosort folder, HistoFolder ProbeTracks by date/probe or SN)';
             else
                 disp('This doesn''t work yet')
                 keyboard
                 % alignment with petersen probe output
                 histoflag = 1;
                 histinfo =load(fullfile(histofile(1).folder,histofile(1).name));
-                fullfile(fullfile(histofile(1).folder,histofile(1).name))
+                fullfile(fullfile(histofile(1).folder,histofile(1).name));
 
                 % Align ephys data with probe
                  [Depth2Area, AlignmentFeatures]  = alignatlasdata_automated(histinfo,AllenCCFPath,sp,clusinfo,1,1,2);
@@ -81,10 +87,90 @@ if ~histodone %Just in case it's not done yet
                 trackcoordinates{shid} = trackcoordinates{shid}(1:size(histinfo{shid},1),:);
             end
             % Align ephys data with probe
-            if exist('lfpD') && ~isempty(lfpD)
-                [Depth2Area,AlignmentFeatures] = alignatlasdata_automated(histinfo,AllenCCFPath,sp,clusinfo,removenoise,0,fullfile(lfpD.folder,lfpD.name),2,trackcoordinates);
-            else
+            if ~exist('HistologyAlignmentMethod','var'), HistologyAlignmentMethod = 'constrained'; end
+            if strcmpi(HistologyAlignmentMethod,'automated')
                 [Depth2Area, AlignmentFeatures] = alignatlasdata_automated(histinfo,AllenCCFPath,sp,clusinfo,removenoise,trackcoordinates);
+                AlignmentFit = [];
+            else
+                % Constrained alignment (scale/offset with the track end as tip, limited local warp),
+                % with LFP landmarks from all recordings used here (they may cover different shanks)
+                LFP = [];
+                RawForLFP = {}; if isfield(Params,'RawDataPaths'), RawForLFP = Params.RawDataPaths; end
+                if ~iscell(RawForLFP), RawForLFP = {RawForLFP}; end
+                % Params.RawDataPaths only lists recordings that are in a UnitMatch run: otherwise take
+                % the raw files from the Kilosort folders' PreparedData.mat
+                if isempty(RawForLFP)
+                    for ki = 1:numel(myKsDirAll)
+                        pd = fullfile(myKsDirAll{ki},'PreparedData.mat');
+                        if ~exist(pd,'file'), continue; end
+                        tmpSP = load(pd,'SessionParams');
+                        if isfield(tmpSP,'SessionParams') && isfield(tmpSP.SessionParams,'RawDataPaths')
+                            rp = tmpSP.SessionParams.RawDataPaths; if ~iscell(rp), rp = {rp}; end
+                            RawForLFP = [RawForLFP(:)' rp(:)'];
+                        end
+                    end
+                    if ~isempty(RawForLFP), fprintf('LFP: raw files from PreparedData.mat (not in a UnitMatch run)\n'); end
+                end
+                if isempty(RawForLFP), warning('GetHistologyOutput:NoRaw','No raw data file for LFP features'); HistoWarnings{end+1} = lastwarn; end
+                for rfi = 1:numel(RawForLFP)
+                    rf = RawForLFP{rfi}; if isstruct(rf), rf = fullfile(rf(1).folder,rf(1).name); end
+                    try
+                        % running vs still periods from the mpep sessions in this recording (if saved)
+                        if exist('SaveRFDir','var'), RunDir = SaveRFDir; else, RunDir = SaveDir; end
+                        % running speed of all sessions in this recording (each its own Timeline):
+                        % synced here if not saved yet (MainAnalysis_SpatialNavigation pipeline)
+                        if exist('ExtractRunTiming','file') == 2 && exist('nidq_sync_used','var') && exist('DataDir2Use','var')
+                            try
+                                ExtractRunTiming(rf,DataDir,DataDir2Use,MiceOpt,midx,thisdate,thisprobe,nidq_sync_used,RunDir);
+                            catch ME
+                                warning('GetHistologyOutput:RunTiming','No running speed for %s: %s',rf,ME.message)
+                                HistoWarnings{end+1} = lastwarn;
+                            end
+                        end
+                        Run = RunningOnProbe(fullfile(RunDir,MiceOpt{midx},thisdate,thisprobe),rf);
+                        L = LFPDepthFeatures(rf,struct('Run',Run));
+                        fprintf('LFP %s: brain state from %s\n',rf,L.State.Source)
+                        if isempty(LFP), LFP = L; elseif ~isempty(L)
+                            LFP.Shank = [LFP.Shank; L.Shank]; LFP.Depth = [LFP.Depth; L.Depth]; LFP.Values = [LFP.Values; L.Values]; LFP.Bad = [LFP.Bad; L.Bad];
+                            if isempty(LFP.RippleCSD), LFP.RippleCSD = L.RippleCSD; elseif ~isempty(L.RippleCSD), LFP.RippleCSD = [LFP.RippleCSD L.RippleCSD]; end
+                            for fc = {'ThetaCSD','DentateCSD','SlowCSD'} % per-shank CSD structs of each recording
+                                if isempty(LFP.(fc{1})), LFP.(fc{1}) = L.(fc{1}); elseif ~isempty(L.(fc{1})), LFP.(fc{1}) = [LFP.(fc{1}) L.(fc{1})]; end
+                            end
+                        end
+                    catch ME
+                        warning('GetHistologyOutput:LFP','No LFP features from %s: %s',rf,ME.message)
+                        HistoWarnings{end+1} = lastwarn;
+                    end
+                end
+                % Tuning landmarks from the passive stimulation analyses of this probe/day
+                % (LoadSpikesRFBoot, Generalmpep_Analysis: run these before MainHistology)
+                if exist('SaveRFDir','var'), TuningDir = SaveRFDir; else, TuningDir = SaveDir; end
+                try
+                    TuningLM = TuningLandmarks(fullfile(TuningDir,MiceOpt{midx},thisdate,thisprobe));
+                catch ME
+                    warning('GetHistologyOutput:Tuning','No tuning landmarks: %s',ME.message)
+                    HistoWarnings{end+1} = lastwarn;
+                    TuningLM = [];
+                end
+                % Visually evoked CSD (early sink: VIS layer 4 / superficial SC), from the mpep
+                % trial onsets on the probe clock (StimTiming in MPEPData.mat)
+                EvokedCSD = [];
+                try
+                    [CSDLM,EvokedCSD] = EvokedCSDLandmarks(fullfile(TuningDir,MiceOpt{midx},thisdate,thisprobe));
+                    if ~isempty(CSDLM), TuningLM = [TuningLM(:); CSDLM(:)]'; end
+                catch ME
+                    warning('GetHistologyOutput:CSD','No visual CSD: %s',ME.message)
+                    HistoWarnings{end+1} = lastwarn;
+                end
+                [Depth2Area, AlignmentFeatures, AlignmentFit, AlignmentState] = alignatlasdata_constrained(histinfo,trackcoordinates,sp,clusinfo,AllenCCFPath, ...
+                    struct('LFP',LFP,'Landmarks',TuningLM,'CSD',EvokedCSD));
+                DepthIsRaw = true; % fitted on these recordings' own site depths
+                % For the joint fit of a chronic probe over days (JointChronicAlignment): this day's
+                % depth offset relative to the reference recording of its UnitMatch run (NaN if none)
+                inUM = ~isnan(clusinfo.UniqueID) & ~isnan(clusinfo.AdjustedDepth);
+                ChronicInfo = struct('DriftZ',median(clusinfo.AdjustedDepth(inUM) - clusinfo.depth(inUM)),'UMDir',{''},'SN',SN);
+                if isfield(Params,'UMDir'), ChronicInfo.UMDir = strjoin(Params.UMDir,';'); end
+                if isempty(ChronicInfo.UMDir), ChronicInfo.DriftZ = NaN; end
             end
         end
     else
@@ -111,14 +197,35 @@ if ~histodone %Just in case it's not done yet
         [Depth2Area, AlignmentFeatures] = alignatlasdata_automated(histinfonew,AllenCCFPath,sp,clusinfo,removenoise,0,fullfile(lfpD.folder,lfpD.name),2);
     end
 end
-if histoflag && ~histodone
+if histoflag && ~histodone && isempty(Depth2Area)
+    warning('GetHistologyOutput:NoAlignment','%s %s %s: automatic alignment failed, nothing saved',MiceOpt{midx},thisdate,thisprobe)
+    histoflag = 0;
+    HistoReason = 'automatic alignment returned no Depth2Area';
+elseif histoflag && ~histodone
+    OutBase = fullfile(SaveDir,MiceOpt{midx},thisdate,thisprobe,[num2str(SN) '_HistoEphysAlignment']);
+    % Keep the previous (possibly manually curated) alignment as *_beforeRedo: the new automatic one
+    % replaces it. Only the first backup is kept, so running again does not overwrite the curated version.
+    for ext = {'.mat','.fig','.bmp'}
+        if exist([OutBase '_Auto' ext{1}],'file') && ~exist([OutBase '_beforeRedo' ext{1}],'file')
+            movefile([OutBase '_Auto' ext{1}],[OutBase '_beforeRedo' ext{1}])
+        end
+    end
     set(gcf,'name',sprintf('%s %s %s',MiceOpt{midx},thisdate,thisprobe))
-    saveas(gcf,fullfile(SaveDir,MiceOpt{midx},thisdate,thisprobe,[num2str(SN) '_HistoEphysAlignment_Auto.fig']))
-    saveas(gcf,fullfile(SaveDir,MiceOpt{midx},thisdate,thisprobe,[num2str(SN) '_HistoEphysAlignment_Auto.bmp']))
+    saveas(gcf,[OutBase '_Auto.fig'])
+    saveas(gcf,[OutBase '_Auto.bmp'])
 
     ManuallyCurated  = false;
     FlaggedForReview = false;
-    save(fullfile(SaveDir,MiceOpt{midx},thisdate,thisprobe,[num2str(SN) '_HistoEphysAlignment_Auto.mat']),'Depth2Area','AlignmentFeatures','ManuallyCurated','FlaggedForReview')
+    if ~exist('AlignmentFit','var'), AlignmentFit = []; end
+    if ~exist('AlignmentState','var'), AlignmentState = []; end
+    if ~exist('ChronicInfo','var'), ChronicInfo = []; end
+    % A tuning/LFP landmark without its areas on the track: check the track in the curation GUI
+    if isstruct(AlignmentFit) && isfield(AlignmentFit,'LandmarkWarnings') && ~isempty(AlignmentFit.LandmarkWarnings)
+        FlaggedForReview = true;
+        HistoWarnings{end+1} = ['flagged for review: ' strjoin(cellstr(AlignmentFit.LandmarkWarnings),' | ')];
+    end
+    save([OutBase '_Auto.mat'],'Depth2Area','AlignmentFeatures','AlignmentFit','ManuallyCurated','FlaggedForReview', ...
+        'AlignmentState','ChronicInfo','DepthIsRaw')
 end
 
 % Add information to clusinfo
@@ -165,13 +272,42 @@ if exist('clusinfo','var') & ~isempty(Depth2Area)
     if all(isnan(clusinfo.AdjustedDepth))
         clusinfo.AdjustedDepth(isnan(clusinfo.AdjustedDepth)) = clusinfo.depth; % Just take normal depth
     end
-    allDists = abs(clusinfo.AdjustedDepth - Depth2Area.Depth') + abs(clusinfo.Shank - Depth2Area.Shank') * 1000;
+    % Depth2Area fitted on this day's own recordings (DepthIsRaw; also a chronic probe since
+    % JointChronicAlignment, which keeps each day's alignment in that day's depth) is in the units'
+    % own site depth: the day's drift is in the fit, and AdjustedDepth (depth + drift relative to the
+    % reference recording of the UnitMatch run) would add it a second time. Older chronic alignments
+    % were fitted on the first day and copied to the other days: those need AdjustedDepth (correct if
+    % the first day holds the UnitMatch reference recording; acute: AdjustedDepth = depth).
+    if DepthIsRaw
+        UnitDepth = clusinfo.depth;
+    else
+        UnitDepth = clusinfo.AdjustedDepth;
+    end
+    % Shank number (0-based, as clusinfo.Shank) of each Depth2Area row. Depth2Area.Shank is the position
+    % of the shank among the shanks with units in the recordings the alignment was made with
+    % (alignatlasdata_automated), not the shank number; newer alignments store ShankAbs. All older
+    % alignments checked (EB036-EB055, 16 probes) were made with units on all shanks, so there
+    % shank number = Shank - 1. (Comparing Shank directly gave units on shanks 1-3 the areas of the
+    % neighbouring shank.)
+    if ismember('ShankAbs',Depth2Area.Properties.VariableNames)
+        D2AShank = Depth2Area.ShankAbs;
+    else
+        D2AShank = Depth2Area.Shank - 1;
+    end
+    NoAlignment = setdiff(unique(clusinfo.Shank),unique(D2AShank));
+    if ~isempty(NoAlignment)
+        warning('GetHistologyOutput:ShankWithoutAlignment','%s %s %s: no histology alignment for shank(s) %s: their units get the areas of the nearest aligned shank (see clusinfo.AreaDist)', ...
+            MiceOpt{midx},thisdate,thisprobe,mat2str(NoAlignment(:)'))
+        HistoWarnings{end+1} = lastwarn;
+    end
+    allDists = abs(UnitDepth - Depth2Area.Depth') + abs(clusinfo.Shank - D2AShank') * 1000;
 
     % Set distances to gray areas to Inf
     allDists(:, grayMask) = Inf;
 
     % Get closest non-gray region
     [mindist, DistIdx] = nanmin(allDists, [], 2);
+    clusinfo.AreaDist = mindist; % um to the assigned histology point (+1000 per shank away; large: outside the aligned range or in white matter)
 
     % Assign
     clusinfo.Area = lower(Depth2Area.Area(DistIdx));
@@ -187,7 +323,7 @@ if exist('clusinfo','var') & ~isempty(Depth2Area)
     [areaopt, id1] = unique(Area,'stable');
     atlastable = readtable('structure_tree_safe_2017.csv');
     if ~isfield(clusinfo,'AreaFN')
-        clusinfo.AreaFN = cellfun(@(X) atlastable.name(find(ismember(lower(atlastable.acronym),X))),clusinfo.Area,'Uni',0)
+        clusinfo.AreaFN = cellfun(@(X) atlastable.name(find(ismember(lower(atlastable.acronym),X))),clusinfo.Area,'Uni',0);
     end
     areaoptFN = clusinfo.AreaFN(id1);
     uniquearean = length(areaopt);

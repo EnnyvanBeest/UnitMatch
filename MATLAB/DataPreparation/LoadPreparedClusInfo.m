@@ -85,11 +85,13 @@ clear spnew
 recsesidxIncluded = false(1,length(KiloSortPaths));
 nclus = length(clusinfo.cluster_id);
 RawPathsUsed = {};
+UMDirsUsed = {}; % UnitMatch run(s) the unique IDs and AdjustedDepth come from
 sp.UniqClu = sp.clu;
 sp.SpikeOnProbe = nan(size(sp.clu));
 clusinfo.UniqueID = (1:length(clusinfo.cluster_id))';
 clusinfo.IMROID = repmat(0,length(clusinfo.cluster_id),1);
 clusinfo.AdjustedDepth = clusinfo.depth;
+MaxDriftUm = 300; % drift estimates larger than this (um) are not trusted: depth is then left uncorrected
 SN = []; % default; overwritten inside UnitMatch block below
 if Params.UnitMatch
     disp('Assigning correct unique ID')
@@ -111,7 +113,13 @@ if Params.UnitMatch
             continue
         end
 
-        UMOutput = load(fullfile(UMOutputAll(imroid).folder,UMOutputAll(imroid).name),'UMparam');
+        try
+            UMOutput = load(fullfile(UMOutputAll(imroid).folder,UMOutputAll(imroid).name),'UMparam');
+        catch ME % e.g. a save that was interrupted: rerun UnitMatch for this probe/IMRO
+            warning('LoadPreparedClusInfo:UMUnreadable','Cannot read %s (%s): skipped, its recordings get no unique IDs or drift correction', ...
+                fullfile(UMOutputAll(imroid).folder,UMOutputAll(imroid).name),ME.message)
+            continue
+        end
         UMparam = UMOutput.UMparam;
         SN = UMparam.AllProbeSN;
         recsesidx = find(ismember(UMparam.KSDir,KiloSortPaths)); % Find which recses id they should have in UM output
@@ -120,28 +128,21 @@ if Params.UnitMatch
             continue
         else
             nAssigned = nAssigned + 1;
+            UMDirsUsed{end+1} = UMOutputAll(imroid).folder; %#ok<AGROW>
         end
 
         UMOutput = load(fullfile(UMOutputAll(imroid).folder,UMOutputAll(imroid).name),'UMparam','UniqueIDConversion');       
         UniqueIDConversion = UMOutput.UniqueIDConversion;
         
         TheseClus = find(ismember(clusinfo.RecSesID,[StoreRecSesID{recsesidx2}]));
-        Adjust4Drift = 0;
         if ~isempty(TheseClus)
             clusinfo.UniqueID(TheseClus) = UniqueIDConversion.UniqueID(ismember(UniqueIDConversion.recsesAll,recsesidx))'; %Assign correct UniqueID
             clusinfo.IMROID(TheseClus) = repmat(IMROId,sum(ismember(clusinfo.RecSesID,[StoreRecSesID{recsesidx2}])),1);
+            % Depth relative to the first recording of this UnitMatch run (Z = depth axis only)
+            DriftZ = DriftPerRecording(UMparam,MaxDriftUm);
             for rrid = 1:numel(recsesidx)
                 TheseClus = find(ismember(clusinfo.RecSesID,[StoreRecSesID{recsesidx2(rrid)}]));
-                if recsesidx(rrid) > 1
-                    try
-                    % Use only the Z (depth) component of drift.
-                    % drift dims: (sessionPair, [X Y Z], timepoint); col 3 = depth axis.
-                    % The old 3D-magnitude approach inflated correction when lateral drift was present.
-                    Adjust4Drift = UMparam.drift(recsesidx(rrid)-1, 3, end);
-                    clusinfo.AdjustedDepth(TheseClus) = clusinfo.depth(TheseClus) + Adjust4Drift;
-                    catch
-                    end
-                end
+                clusinfo.AdjustedDepth(TheseClus) = clusinfo.depth(TheseClus) + DriftZ(recsesidx(rrid));
             end
         end
         sp.AdjustedspikeDepth = sp.spikeDepths;
@@ -162,6 +163,7 @@ if Params.UnitMatch
     end
 end
 Params.RawDataPaths = RawPathsUsed;
+Params.UMDir = UMDirsUsed;
 Params.KSDir = KiloSortPaths;
 Params.SN = SN;
 %% add nans for missing UID values to not confuse them with other UIDs
@@ -181,3 +183,4 @@ end
 
 
 return
+% (DriftPerRecording: DriftPerRecording.m, also used by ReplaceUniqueIDs)

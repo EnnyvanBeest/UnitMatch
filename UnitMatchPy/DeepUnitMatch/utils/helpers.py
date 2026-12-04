@@ -3,18 +3,39 @@ import numpy as np
 import os
 import h5py
 import json
+import pickle
 import sqlite3
 import datetime
+import sys
 
 
-# PROJECT_ROOT is the directory that holds both sibling repos (DeepMatch + DeepUnitMatch)
-# alongside the shared data/results and the committed metadata_index.json.
-REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-# PROJECT_ROOT = os.path.normpath(
-#     os.path.join(REPO_ROOT, os.pardir, os.pardir, os.pardir)
-# )
-PROJECT_ROOT = r"\\znas\Lab\Share\UNITMATCHTABLES_ENNY_CELIAN_JULIE\DeepUM_NatMeth2026_V3_OnMergedData"
-METADATA_INDEX_PATH = os.path.join(PROJECT_ROOT, "metadata_index.json")
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # .../UnitMatchPy/DeepUnitMatch
+
+
+def _paper_config():
+    """
+    PaperAnalyses/pipeline_config.py, the paths of the paper analysis. Imported
+    only when needed: PaperAnalyses/ is not part of the installed package.
+    """
+    path = os.path.join(os.path.dirname(REPO_ROOT), "PaperAnalyses")
+    if path not in sys.path:
+        sys.path.insert(0, path)
+    import pipeline_config
+
+    return pipeline_config
+
+
+def __getattr__(name):
+    # PROJECT_ROOT (merged-data analysis output), METADATA_INDEX_PATH (recording
+    # date of every session) and _cfg, as used by the paper-analysis scripts
+    if name == "_cfg":
+        return _paper_config()
+    if name == "PROJECT_ROOT":
+        return _paper_config().ANALYSIS_OUTPUT
+    if name == "METADATA_INDEX_PATH":
+        return _paper_config().METADATA_INDEX_PATH
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
 
 _metadata_index_cache = None
 
@@ -107,6 +128,7 @@ def _load_metadata_index():
     """Load and cache the committed metadata_index.json (built once per process)."""
     global _metadata_index_cache
     if _metadata_index_cache is None:
+        METADATA_INDEX_PATH = _paper_config().METADATA_INDEX_PATH
         if not os.path.isfile(METADATA_INDEX_PATH):
             raise FileNotFoundError(
                 f"Metadata index not found at {METADATA_INDEX_PATH}; "
@@ -137,10 +159,48 @@ def _index_entry(key: str):
     index = _load_metadata_index()
     if key not in index:
         raise KeyError(
-            f"'{key}' is not in the metadata index ({METADATA_INDEX_PATH}); "
+            f"'{key}' is not in the metadata index ({_paper_config().METADATA_INDEX_PATH}); "
             f"re-run build_metadata_index.py if this location is new."
         )
     return index[key]
+
+
+_session_folder_cache = {}
+
+
+def session_folders(mouse, probe, loc):
+    """
+    {RecSes (1-based int): position in the location's full session list} for
+    the merged-data runs of this location.
+
+    metadata_index.json numbers sessions by folder (key = folder + 1), but a
+    run's RecSes count only the sessions it loaded: sessions without usable
+    units are dropped (see run_deepunitmatch_batch_onMerged.load_waveforms_for_good_units),
+    so after a dropped session RecSes and folder differ. Every run saves the
+    folder of each RecSes as param["session_index"] (all methods load the same
+    sessions); older outputs without it fall back to RecSes = folder + 1.
+    """
+    key = (mouse, probe, loc)
+    if key not in _session_folder_cache:
+        mapping = None
+        for method in ("DeepUnitMatch", "UMPy"):
+            path = os.path.join(_paper_config().ANALYSIS_OUTPUT, mouse, probe, loc, method, "UMparam.pickle")
+            if os.path.isfile(path):
+                with open(path, "rb") as f:
+                    index = pickle.load(f).get("session_index")
+                if index is not None:
+                    mapping = {recses: int(folder) for recses, folder in enumerate(index, start=1)}
+                    break
+        _session_folder_cache[key] = mapping
+    return _session_folder_cache[key]
+
+
+def _by_recses(mouse, probe, loc, per_folder_key):
+    """Re-key a {str(folder + 1): value} dict of the metadata index by RecSes."""
+    folders = session_folders(mouse, probe, loc)
+    if folders is None:  # older outputs: RecSes = folder + 1
+        return {int(k): v for k, v in per_folder_key.items()}
+    return {recses: per_folder_key.get(str(folder + 1)) for recses, folder in folders.items()}
 
 
 def expids_from_index(mt_path: str):
@@ -156,7 +216,7 @@ def expids_from_index(mt_path: str):
     loc-level dict with "mouse", "probe" and "loc".
     """
     entry = _index_entry(loc_key_from_mt_path(mt_path))
-    exp_ids = {int(recses): name for recses, name in entry["exp_ids"].items()}
+    exp_ids = _by_recses(entry["mouse"], entry["probe"], entry["loc"], entry["exp_ids"])
     metadata = {k: entry[k] for k in ("mouse", "probe", "loc")}
     return exp_ids, metadata
 
@@ -169,10 +229,9 @@ def index_dates_from_loc(mouse, probe, loc):
     data drive) is needed at test time.
     """
     entry = _index_entry(f"{mouse}/{probe}/{loc}")
-    dates = {}
-    for recses, date_str in entry.get("dates", {}).items():
-        dates[int(recses)] = datetime.date.fromisoformat(date_str) if date_str else None
-    return dates
+    # the index is keyed by folder; RecSes can differ (see session_folders)
+    by_recses = _by_recses(mouse, probe, loc, entry.get("dates", {}))
+    return {recses: datetime.date.fromisoformat(d) if d else None for recses, d in by_recses.items()}
 
 
 def pick(mt, r1, r2, tight: bool = False):
@@ -238,14 +297,14 @@ def save_final_results(results_accumulator, results_dir, save_names=None):
         temp_path = os.path.join(results_dir, f"{save_name}_results_temp.csv")
         final_path = os.path.join(results_dir, f"{save_name}_results.csv")
 
-        df_new = pd.concat(results_accumulator[col_name], ignore_index=True)
-
+        # The accumulator holds every location; the temp file is only a snapshot
+        # of part of it (written every 20 locations in case of a crash). It used
+        # to be concatenated with the accumulator here, so every location in the
+        # snapshot was written twice: drop_duplicates() missed the copies because
+        # reading the temp CSV back changes dtypes (probe/loc as int, not str).
+        df_final = pd.concat(results_accumulator[col_name], ignore_index=True)
         if os.path.exists(temp_path):
-            df_temp = pd.read_csv(temp_path)
-            df_final = pd.concat([df_temp, df_new], ignore_index=True)
-            os.remove(temp_path)  # Clean up temp file
-        else:
-            df_final = df_new
+            os.remove(temp_path)
 
         df_final.drop_duplicates(inplace=True)
         df_final = df_final.reset_index(drop=True)

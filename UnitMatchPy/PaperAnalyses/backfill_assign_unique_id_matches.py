@@ -1,3 +1,9 @@
+# SUPERSEDED for new runs: every matching run in run_deepunitmatch_batch_onMerged.py
+# (run_umpy_core / run_dum_core / legacy core) now writes its own
+# "<run>_AssignUniqueID" and "<run>_AssignUniqueID_Conservative" folders
+# (save_uid_match_summaries), for every condition, not only DeepUnitMatch/UMPy.
+# This script is only needed for outputs produced before that change.
+#
 # Backfill script: for every completed DeepUnitMatch/UMPy output under
 # BASE_OUTPUT, writes sibling "<Model>_AssignUniqueID" (intermediate) and
 # "<Model>_AssignUniqueID_Conservative" (conservative) folders whose
@@ -66,6 +72,7 @@ sys.path.insert(0, os.path.dirname(_HERE))
 sys.path.insert(0, os.path.join(_HERE, "DeepUnitMatch"))
 
 import batch_lock
+import pipeline_config as cfg
 import UnitMatchPy.save_utils as su
 from DeepUnitMatch.testing import test
 
@@ -90,7 +97,7 @@ UID_VARIANTS = {
 
 # A group/source/variant is skipped once its output exists and is at least
 # this new (see batch_lock.sentinel_is_fresh). None = plain "skip if present".
-REDO_FROM_DATE = None
+REDO_FROM_DATE = cfg.REDO_FROM_DATE  # see pipeline_config.py
 
 
 def get_uid_dir(merged_dir, source_model, variant_suffix):

@@ -8,8 +8,7 @@
 # / overlord.py), both relevant here:
 #   1. Candidate-pair gate: pairs farther apart than max_dist are never
 #      considered at all (overlord.extract_metric_scores' include_these_pairs,
-#      and -- since the DUM adaptive-prior fix -- DUM's own per-pair
-#      include_these_pairs_idx in run_deep_unit_match_core).
+#      used by both DUM and UMPy since they share one matching pipeline).
 #   2. Normalisation scale for the centroid-distance score itself
 #      (metric_functions.centroid_metrics / get_euclidean_metrics_chunked:
 #      centroid_dist = 1 - (dist - min) / (max_dist - min)). Both of those
@@ -30,12 +29,12 @@
 # the sweep by *capping* it rather than coupling it 1:1 to max_dist: at each
 # sweep point neighbour_dist = min(default neighbour_dist, max_dist) -- so it
 # only ever shrinks (max_dist=20) and otherwise stays at its sensible default
-# (max_dist=50/100/inf), rather than growing past the point where it would be
+# (max_dist=50/100/200/inf), rather than growing past the point where it would be
 # diluted by mostly-obvious non-matches.
 #
 # Each such folder sits alongside the DeepUnitMatch/ and UMPy/ subfolders that
 # run_deepunitmatch_batch_onMerged.py writes for the same dataset, using the
-# exact same extraction/matching/saving pipeline (run_deep_unit_match_core /
+# exact same extraction/matching/saving pipeline (run_dum_core /
 # run_umpy_core), just against a modified param dict.
 
 import os
@@ -56,17 +55,21 @@ sys.path.insert(0, os.path.dirname(_HERE))
 sys.path.insert(0, os.path.join(_HERE, "DeepUnitMatch"))
 
 import batch_lock
+import pipeline_config as cfg
 import UnitMatchPy.default_params as default_params
 import run_deepunitmatch_batch_onMerged as base_batch
 from DeepUnitMatch.testing import test
 
-MAX_DIST_VALUES = [20, 50, 100, float("inf")]
+# The default max_dist (100 um, default_params) is not rerun: its results are
+# DeepUnitMatch/ and UMPy/ (pipeline_config.MODEL_GROUPS["maxdist_DUM"] / ["maxdist_UMPy"]).
+DEFAULT_MAX_DIST = default_params.get_default_param()["max_dist"]
+MAX_DIST_VALUES = [d for d in (20, 50, 100, 200, float("inf")) if d != DEFAULT_MAX_DIST]
 DEFAULT_NEIGHBOUR_DIST = default_params.get_default_param()["neighbour_dist"]
 
 # See batch_lock.sentinel_is_fresh() / run_deepunitmatch_batch_onMerged.py's
 # REDO_FROM_DATE for what this does. A dataset/max_dist/method combo is
 # skipped once its MatchingOverview.png exists and is at least this new.
-REDO_FROM_DATE = datetime.datetime(2026, 7, 22, 19, 0, 0)
+REDO_FROM_DATE = cfg.REDO_FROM_DATE  # see pipeline_config.py
 
 
 # ── sweep-point helpers ──────────────────────────────────────────────────────
@@ -90,7 +93,7 @@ def format_dist(value):
 def sess_with_max_dist(sess, max_dist):
     """
     Shallow-copy sess with param["max_dist"]/param["neighbour_dist"] overridden.
-    run_deep_unit_match_core/run_umpy_core each do their own
+    run_dum_core/run_umpy_core each do their own
     copy.deepcopy(sess["param"]) internally, so this shallow override is
     isolated per sweep point without needing to touch the original sess.
     """
@@ -207,8 +210,7 @@ def main():
                 continue
 
             if model is None and any(method == "DUM" for _, method in pending):
-                print("Loading DeepUnitMatch model …")
-                model = test.load_trained_model(device=base_batch.DEVICE)
+                model = base_batch.load_dum_model()  # the paper model (pipeline_config.PAPER_MODEL_PATH)
 
             for max_dist, method in pending:
                 save_dir = get_maxdist_save_dir(merged_dir, max_dist, method)
@@ -216,7 +218,7 @@ def main():
                 sess_mod = sess_with_max_dist(sess, max_dist)
                 try:
                     if method == "DUM":
-                        base_batch.run_deep_unit_match_core(
+                        base_batch.run_dum_core(
                             sess_mod, save_dir, model, label=label
                         )
                     else:

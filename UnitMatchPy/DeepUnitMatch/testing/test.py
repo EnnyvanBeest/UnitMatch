@@ -2,28 +2,49 @@ import os
 import sys
 from pathlib import Path
 
-# Ensure the DeepUnitMatch package root is on the path so `utils` is
-# importable regardless of the caller's working directory.
-sys.path.insert(0, str(Path(__file__).parent.parent))
+# Paper scripts also import this module as `testing.test` with only DeepUnitMatch/ on
+# the path; make the DeepUnitMatch package itself importable in that case.
+if not (__package__ or "").startswith("DeepUnitMatch"):
+    sys.path.append(str(Path(__file__).resolve().parents[2]))
 
-from utils.losses import clip_sim, CustomClipLoss, Projector
-from utils.npdataset import (
+from DeepUnitMatch.utils.losses import clip_sim
+from DeepUnitMatch.utils.npdataset import (
     NeuropixelsDataset_cortexlab,
     ValidationExperimentBatchSampler,
 )
-from utils.helpers import read_pos
+from DeepUnitMatch.utils.mymodel import SpatioTemporalCNN_V2
 import numpy as np
-from utils.mymodel import SpatioTemporalCNN_V2
 import torch
 from torch.utils.data import DataLoader
 from tqdm import tqdm
 import pandas as pd
 from sklearn.neighbors import KernelDensity
-import importlib
-from utils import helpers
+from DeepUnitMatch.utils import helpers
+from DeepUnitMatch.utils.helpers import *
+from DeepUnitMatch.utils.helpers import read_pos
 
-importlib.reload(helpers)
-from utils.helpers import *
+# DeepUnitMatch's matching settings. Matching runs through the UnitMatch
+# pipeline (UnitMatchPy.overlord.extract_metric_scores + Naive Bayes) with two
+# scores: the DNN similarity (dnn_similarity_score) and UnitMatch's centroid
+# distance. In the total score (thresholds, candidate pairs, drift correction)
+# the similarity is weighted 5:1 against the distance, the same ratio as
+# UnitMatch's five waveform metrics to its one centroid distance. The Naive
+# Bayes uses the two scores as its predictors, unweighted.
+DUM_SCORES = ["similarity", "centroid_dist"]
+DUM_SCORE_WEIGHTS = {"similarity": 5, "centroid_dist": 1}
+
+
+def dnn_similarity_score(sim_matrix):
+    """
+    DNN cosine similarity [-1, 1] -> [0, 1] score, (sim + 1) / 2.
+
+    Every UnitMatch score lives in [0, 1]: the Naive Bayes kernels are
+    histograms over [0, 1] (bayes_functions.get_parameter_kernels) and
+    predictions snap each value to the nearest bin. Raw negative similarities
+    would be left out of the kernels but scored as 0. The mapping is monotonic,
+    so no information is lost.
+    """
+    return (np.asarray(sim_matrix, dtype=float) + 1) / 2
 
 
 def _parse_unitmatch_good_units(unit_label_paths):
@@ -65,16 +86,24 @@ def _parse_unitmatch_good_units(unit_label_paths):
 
 
 def load_trained_model(device="cpu", read_path=None, n_output=256):
+    """
+    Load an encoder checkpoint (fine-tuned or AE-only) for inference.
 
-    model = SpatioTemporalCNN_V2(n_channel=30, n_time=60, n_output=n_output).to(device)
-    model = model.double()
+    Checkpoints from train_finetune.run_finetune carry a "config"; its
+    n_output is used (overriding the argument), and models trained with
+    channel geometry get model.uses_channel_pos = True so inference() feeds
+    them each channel's position. Older checkpoints have no config: n_output
+    as given, no geometry.
+    """
     if read_path is None:
         current_dir = Path(__file__).parent.parent
         read_path = current_dir / "utils" / "model"
 
     print(f"Loading model from {read_path}...")
 
-    checkpoint = torch.load(read_path, map_location=device)
+    checkpoint = torch.load(read_path, map_location=device, weights_only=False)
+    config = checkpoint.get("config") or {}
+    n_output = config.get("n_output", n_output)
 
     if "n_output" in checkpoint and checkpoint["n_output"] != n_output:
         raise ValueError(
@@ -82,32 +111,50 @@ def load_trained_model(device="cpu", read_path=None, n_output=256):
             f"but n_output={n_output} was requested."
         )
 
-    # strict=False: checkpoints saved before the ChannelPositionalBias
-    # ("pos_bias.*") submodule was added (e.g. utils/model_PreJuly2026) are
-    # missing those keys; they're left at random init and, since such old
-    # preprocessed data has no ChannelValid field either (all-invalid mask),
-    # never actually get used -- see ChannelPositionalBias.forward.
+    model = SpatioTemporalCNN_V2(n_channel=30, n_time=60, n_output=n_output).to(device)
+    model = model.double()
+    model.uses_channel_pos = bool(config.get("with_geometry", False))
+
     if "clip_loss" in checkpoint:
         # Fine-tuned (clip-loss) checkpoint: checkpoint["model"] is the encoder alone.
-        model.load_state_dict(checkpoint["model"], strict=False)
-        clip_loss = CustomClipLoss().to(device)
-        clip_loss.load_state_dict(checkpoint["clip_loss"])
-        clip_loss.eval()
+        state = checkpoint["model"]
     else:
         # Autoencoder-only checkpoint: checkpoint["model"] holds encoder.*/decoder.*
         # keys for the full SpatioTemporalAutoEncoder_V2; checkpoint["encoder"] is
         # the encoder-only state dict we actually need here.
-        model.load_state_dict(checkpoint["encoder"], strict=False)
+        state = checkpoint["encoder"]
+    load_encoder_state(model, state, source=read_path)
     model.eval()
-
-    # Load projector
-    projector = Projector(
-        input_dim=256, output_dim=128, hidden_dim=128, n_hidden_layers=1, dropout=0.1
-    ).to(device)
-    projector = projector.double()
-
-    # Can also return projector if needed
+    # (Only the encoder is used for inference: similarity = cosine of its
+    # outputs. The projection head and the loss' temperature are training-only.)
     return model
+
+
+def load_encoder_state(model, state, source=""):
+    """
+    Load an encoder state dict, failing loudly on any mismatch -- except the
+    ChannelPositionalBias ("pos_bias.*") parameters, which checkpoints saved
+    before that submodule existed don't have. They stay at their initial
+    values and are never used unless channel positions are passed to the
+    model (inference doesn't). Previously strict=False was used for this,
+    which would also have silently left *any* mis-named layer at random init.
+    """
+    missing, unexpected = model.load_state_dict(state, strict=False)
+    missing = [k for k in missing if not k.startswith("pos_bias.")]
+    if missing or unexpected:
+        raise RuntimeError(
+            f"Checkpoint {source} does not match the encoder: "
+            f"missing {missing}, unexpected {unexpected}"
+        )
+
+
+def latest_checkpoint(ckpt_dir):
+    """Path of the highest-epoch ckpt_epoch_<N> file in ckpt_dir (by epoch number, not name)."""
+    ckpts = [f for f in os.listdir(ckpt_dir) if f.startswith("ckpt_epoch_")]
+    if not ckpts:
+        raise FileNotFoundError(f"No ckpt_epoch_* files found in {ckpt_dir}")
+    ckpts.sort(key=lambda x: int(x.split("_")[-1]))
+    return os.path.join(ckpt_dir, ckpts[-1])
 
 
 def reorder_by_depth(matrix: np.ndarray, pos1: np.ndarray, pos2) -> np.ndarray:
@@ -141,34 +188,31 @@ def inference(model, data_dir, unit_label_paths=None):
     good_units = _parse_unitmatch_good_units(unit_label_paths)
     unit_order = good_units if good_units is not None else "unitmatch"
     test_dataset = NeuropixelsDataset_cortexlab(data_dir, unit_order=unit_order)
+    # models trained with channel geometry get each channel's position too
+    use_geometry = getattr(model, "uses_channel_pos", False)
+    test_dataset.with_geometry = use_geometry
     test_sampler = ValidationExperimentBatchSampler(test_dataset, shuffle=False)
     test_loader = DataLoader(test_dataset, batch_sampler=test_sampler)
 
-    submatrices = []
-    n_batches = len(test_loader)
     device = next(model.parameters()).device
 
-    for estimates_i, _, positions_i, exp_ids_i, filepaths_i in tqdm(test_loader):
-        # Forward pass
-        enc_estimates_i = model(estimates_i.to(device))  # shape [bsz, 256]
+    # Encode each session once: first halves as rows, second halves as columns
+    # (one batch = one session). Previously every session's second halves were
+    # re-encoded for every session's first halves (n_sessions^2 passes).
+    enc_first, enc_second = [], []
+    with torch.no_grad():
+        for batch in tqdm(test_loader):
+            if use_geometry:
+                first, second, _, pos_1, valid_1, pos_2, valid_2, _, _ = batch
+                enc_first.append(model(first.to(device), pos_1.to(device), valid_1.to(device)))
+                enc_second.append(model(second.to(device), pos_2.to(device), valid_2.to(device)))
+            else:
+                first, second = batch[0], batch[1]
+                enc_first.append(model(first.to(device)))
+                enc_second.append(model(second.to(device)))
 
-        for _, candidates_j, positions_j, exp_ids_j, filepaths_j in tqdm(test_loader):
-            enc_candidates_j = model(candidates_j.to(device))
-            s = clip_sim(enc_estimates_i, enc_candidates_j)
-            submatrices.append(s.detach().cpu().numpy())
-
-    result_rows = []
-    for i in range(n_batches):
-        row_matrices = []
-        for j in range(n_batches):
-            matrix_idx = i * n_batches + j
-            row_matrices.append(submatrices[matrix_idx])
-        row = np.hstack(row_matrices)
-        result_rows.append(row)
-
-    result = np.vstack(result_rows)
-
-    return result
+    result = clip_sim(torch.cat(enc_first), torch.cat(enc_second))
+    return result.detach().cpu().numpy()
 
 
 def get_threshold(prob_matrix: np.ndarray, session_id, MAP=False):
@@ -469,22 +513,19 @@ def get_ISI_histograms(param, ISIbins):
         times = np.load(os.path.join(KSdirs[session], "spike_times.npy")) / fs
         clusters = np.load(os.path.join(KSdirs[session], "spike_clusters.npy"))
 
-        for clusid in tqdm(good_units[session].squeeze()):
-            idx1 = np.where(clusters == clusid)[0]
-
-            for cv in range(2):
-                if idx1.size > 0:
-                    if idx1.size < 50 and cv == 0:
-                        print(
-                            f"Warning: Fewer than 50 spikes for neuron {clusid}, please check your inclusion criteria"
-                        )
-                    # Split idx1 into two halves
-                    if cv == 0:
-                        idx1 = idx1[: len(idx1) // 2]
-                    else:
-                        idx1 = idx1[len(idx1) // 2 :]
+        for clusid in tqdm(np.atleast_1d(good_units[session].squeeze())):
+            idx = np.where(clusters == clusid)[0]
+            if idx.size < 50:
+                print(
+                    f"Warning: Fewer than 50 spikes for neuron {clusid}, please check your inclusion criteria"
+                )
+            # cross-validation folds: first and second half of the unit's spikes
+            # (before, the second fold was taken from the first half, i.e. the
+            # second quarter of the spikes, a subset of the first fold)
+            for cv, idx_cv in enumerate([idx[: idx.size // 2], idx[idx.size // 2 :]]):
+                if idx_cv.size > 0:
                     ISIMat[:, cv, index], _ = np.histogram(
-                        np.diff(times[idx1].astype(float)), bins=ISIbins
+                        np.diff(times[idx_cv].astype(float)), bins=ISIbins
                     )
 
             index += 1
@@ -1126,6 +1167,9 @@ def get_stimulus_triggered_psth(
     for stim_idx, stim_id in enumerate(unique_stimulus_ids):
         # Get all trials with this stimulus ID
         stim_trials = np.where(trials_IDs == stim_id)[0]
+        # repeats this stimulus doesn't have are missing (NaN, skipped by the
+        # nanmeans in get_natim_responses), not trials without spikes (0)
+        psth[:, stim_idx, :, len(stim_trials):] = np.nan
 
         for repeat_idx, trial_idx in enumerate(stim_trials):
             trial_onset = trials_onsetTimes[trial_idx]
@@ -1201,9 +1245,10 @@ def natim_correlations(param, merged_architecture=False):
         all_stimulus_responses[0, :, :].T, all_stimulus_responses[1, :, :].T
     )
 
-    # Fisher z-transform
-    z_timecourse = 0.5 * np.arctanh(timecourse_corr)
-    z_stimulus = 0.5 * np.arctanh(stimulus_corr)
+    # Fisher z-transform (arctanh; the former extra factor 0.5 shrank the
+    # combined correlation without changing its ranking, so AUCs are unaffected)
+    z_timecourse = np.arctanh(timecourse_corr)
+    z_stimulus = np.arctanh(stimulus_corr)
 
     # Average z-scores
     z_fingerprint = (z_timecourse + z_stimulus) / 2.0
@@ -1232,6 +1277,12 @@ def AUC(matches: np.ndarray, func_metric: np.ndarray, session_id):
     within_session = (session_id[:, None] == session_id).astype(bool)
     func_across = func_metric[~within_session]
     matches_across = matches[~within_session]
+    # Single undefined pairs (e.g. a unit with only one undefined fold: NaN
+    # column, finite row) are left out too; argsort would otherwise rank NaN
+    # as the highest value.
+    defined = np.isfinite(func_across)
+    func_across = func_across[defined]
+    matches_across = matches_across[defined]
 
     P = np.sum(matches_across)
     if P < 1:

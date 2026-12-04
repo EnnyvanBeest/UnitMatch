@@ -1,3 +1,10 @@
+# SUPERSEDED: DeepUnitMatch and UMPy now share one matching pipeline
+# (run_dum_core / run_umpy_core in run_deepunitmatch_batch_onMerged.py), so the
+# main DeepUnitMatch-vs-UMPy comparison already differs only in the score.
+# This script still drives the DeepUnitMatch-specific legacy pipeline
+# (run_deep_unit_match_core) and is no longer part of the paper pipeline;
+# kept for reference.
+#
 # Batch wrapper: runs a "score swap" test of DeepUnitMatch and UMPy on the
 # *merged* dataset (see run_deepunitmatch_batch_onMerged.py for how that tree
 # is built and how sessions/good units are derived) -- i.e. feed each
@@ -45,13 +52,14 @@ sys.path.insert(0, os.path.dirname(_HERE))
 sys.path.insert(0, os.path.join(_HERE, "DeepUnitMatch"))
 
 import batch_lock
+import pipeline_config as cfg
 import run_deepunitmatch_batch_onMerged as base_batch
 from DeepUnitMatch.testing import test
 
 # See batch_lock.sentinel_is_fresh() / run_deepunitmatch_batch_onMerged.py's
 # REDO_FROM_DATE for what this does. A dataset/method combo is skipped once
 # its MatchingOverview.png exists and is at least this new.
-REDO_FROM_DATE = datetime.datetime(2026, 8, 22, 0, 0, 0)
+REDO_FROM_DATE = cfg.REDO_FROM_DATE  # see pipeline_config.py
 
 CONDITIONS = ("DUM_totalscore", "UMPy_simscore")
 

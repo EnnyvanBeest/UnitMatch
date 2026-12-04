@@ -1,3 +1,5 @@
+# SUPERSEDED (October 2026 rerun): the cross-validation models are trained and evaluated by PaperAnalyses/train_paper_models.py (xval_m*). generate_manifest() here is still used for the mouse subsets.
+# Kept for reference; not part of the pipeline.
 """End-to-end mouse-count cross-validation: train + immediately evaluate.
 
 Redo of Exclude_mice_experiment.py (which trained on {1, 6, 12}-mouse subsets
@@ -542,7 +544,7 @@ def run_inference_stage(xval_name: str, checkpoint_path: str, eval_groups: Seque
             sess = base_batch._prepare_session(merged_dir)
             if sess is None:
                 continue
-            base_batch.run_deep_unit_match_core(
+            base_batch.run_dum_core(
                 sess, save_dir, model, label=f"xval_{xval_name}"
             )
         except Exception as e:

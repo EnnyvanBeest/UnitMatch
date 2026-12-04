@@ -1,3 +1,5 @@
+# SUPERSEDED (October 2026 rerun): the mouse-count cross-validation is train_paper_models.py (--jobs paper: xval_m*).
+# Kept for reference; not part of the pipeline.
 # Batch wrapper: runs DeepUnitMatch on the *merged* dataset (see
 # run_deepunitmatch_batch_onMerged.py for how that tree is built and how
 # sessions/good units are derived) once per trained checkpoint under
@@ -16,7 +18,7 @@
 #
 # Each such folder sits alongside the DeepUnitMatch/ and UMPy/ subfolders that
 # run_deepunitmatch_batch_onMerged.py writes for the same dataset, using the
-# exact same inference/matching/saving pipeline (run_deep_unit_match_core),
+# exact same inference/matching/saving pipeline (run_dum_core: the matching pipeline shared with UMPy),
 # just against a different checkpoint.
 
 import os
@@ -37,6 +39,7 @@ sys.path.insert(0, os.path.dirname(_HERE))
 sys.path.insert(0, os.path.join(_HERE, "DeepUnitMatch"))
 
 import batch_lock
+import pipeline_config as cfg
 import run_deepunitmatch_batch_onMerged as base_batch
 from DeepUnitMatch.testing import test
 
@@ -51,7 +54,7 @@ EXCLUDE_MICE_ROOT = os.path.join(
 # plain "skip if present" (appropriate here since these models are new and no
 # prior run needs to be superseded); a far-future date would reproduce old
 # REDO=True behaviour.
-REDO_FROM_DATE = None
+REDO_FROM_DATE = cfg.REDO_FROM_DATE  # see pipeline_config.py
 RUN_UNFINETUNED_MODELS = False  # if False, skip the after_ae (not fine-tuned) checkpoints
 
 
@@ -89,7 +92,7 @@ def discover_exclude_mice_models():
                     continue
                 models.append(
                     {
-                        "checkpoint": str(ckpts[0]),
+                        "checkpoint": str(max(ckpts, key=lambda p: int(p.name.split("_")[-1]))),  # highest epoch, not first by name
                         "n_output": 256,
                         "subfolder_name": f"exclude_mice_{model_name}_{stage}",
                     }
@@ -213,7 +216,7 @@ def main():
                 save_dir = get_exclude_mice_save_dir(merged_dir, model_info)
                 try:
                     model = get_model_for_checkpoint(model_cache, model_info)
-                    base_batch.run_deep_unit_match_core(
+                    base_batch.run_dum_core(
                         sess, save_dir, model, label=model_info["subfolder_name"]
                     )
                 except Exception as e:

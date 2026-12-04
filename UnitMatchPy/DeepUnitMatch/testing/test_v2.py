@@ -1,29 +1,30 @@
+# SUPERSEDED by test.py (October 2026), which handles models trained with
+# channel geometry (model.uses_channel_pos) and has the corrected functional
+# scores (ISI cross-validation folds, natural-image repeats, NaN handling in
+# AUC). Kept only for reference; nothing in the pipeline imports it.
 import os
 import sys
 from pathlib import Path
 
-# Ensure the DeepUnitMatch package root is on the path so `utils` is
-# importable regardless of the caller's working directory.
-sys.path.insert(0, str(Path(__file__).parent.parent))
+# Make the DeepUnitMatch package importable regardless of the caller's working directory.
+sys.path.append(str(Path(__file__).resolve().parents[2]))
 
-from utils.losses_v2 import clip_sim, CustomClipLoss, Projector
-from utils.npdataset_v2 import (
+from DeepUnitMatch.utils.losses_v2 import clip_sim, CustomClipLoss, Projector
+from DeepUnitMatch.utils.npdataset_v2 import (
     NeuropixelsDataset_cortexlab,
     ValidationExperimentBatchSampler,
 )
-from utils.helpers import read_pos
+from DeepUnitMatch.utils.helpers import read_pos
 import numpy as np
-from utils.mymodel import SpatioTemporalCNN_V2
+from DeepUnitMatch.utils.mymodel import SpatioTemporalCNN_V2
 import torch
 from torch.utils.data import DataLoader
 from tqdm import tqdm
 import pandas as pd
 from sklearn.neighbors import KernelDensity
-import importlib
-from utils import helpers
+from DeepUnitMatch.utils import helpers
 
-importlib.reload(helpers)
-from utils.helpers import *
+from DeepUnitMatch.utils.helpers import *
 
 
 def _parse_unitmatch_good_units(unit_label_paths):

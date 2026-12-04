@@ -1,3 +1,5 @@
+# SUPERSEDED (October 2026 rerun): the baselines are trained and evaluated by train_paper_models.py (--jobs paper: DUM_untrained, DUM_AE_only, DUM_finetuned_only).
+# Kept for reference; not part of the pipeline.
 # Batch wrapper: runs DeepUnitMatch on the *merged* dataset (see
 # run_deepunitmatch_batch_onMerged.py for how that tree is built and how
 # sessions/good units are derived) once per baseline checkpoint under
@@ -16,7 +18,7 @@
 #
 # Each such folder sits alongside the DeepUnitMatch/ and UMPy/ subfolders that
 # run_deepunitmatch_batch_onMerged.py writes for the same dataset, using the
-# exact same inference/matching/saving pipeline (run_deep_unit_match_core),
+# exact same inference/matching/saving pipeline (run_dum_core: the matching pipeline shared with UMPy),
 # just against a different checkpoint.
 
 import os
@@ -37,6 +39,7 @@ sys.path.insert(0, os.path.dirname(_HERE))
 sys.path.insert(0, os.path.join(_HERE, "DeepUnitMatch"))
 
 import batch_lock
+import pipeline_config as cfg
 import run_deepunitmatch_batch_onMerged as base_batch
 from DeepUnitMatch.testing import test
 
@@ -55,7 +58,7 @@ BASELINE_DIRS = (
 # REDO_FROM_DATE for what this does: a dataset/model combo is skipped once its
 # MatchingOverview.png exists and is at least this new. None falls back to
 # plain "skip if present"; a far-future date reproduces old REDO=True.
-REDO_FROM_DATE = datetime.datetime(2026, 7, 31, 15, 0, 0)
+REDO_FROM_DATE = cfg.REDO_FROM_DATE  # see pipeline_config.py
 
 
 # ── baseline-model discovery ─────────────────────────────────────────────────
@@ -81,7 +84,7 @@ def discover_baseline_models():
             continue
         models.append(
             {
-                "checkpoint": str(ckpts[0]),
+                "checkpoint": str(max(ckpts, key=lambda p: int(p.name.split("_")[-1]))),  # highest epoch, not first by name
                 "n_output": 256,
                 "subfolder_name": subfolder_name,
             }
@@ -205,7 +208,7 @@ def main():
                 save_dir = get_baseline_save_dir(merged_dir, model_info)
                 try:
                     model = get_model_for_checkpoint(model_cache, model_info)
-                    base_batch.run_deep_unit_match_core(
+                    base_batch.run_dum_core(
                         sess, save_dir, model, label=model_info["subfolder_name"]
                     )
                 except Exception as e:
