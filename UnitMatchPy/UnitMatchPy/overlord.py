@@ -75,6 +75,7 @@ def extract_metric_scores(
     to_use=None,
     extra_scores=None,
     drift_to_use=None,
+    drift_within_max_dist=False,
 ):
     """
     This function runs all of the metric calculations and drift correction to calculate the probability
@@ -110,6 +111,12 @@ def extract_metric_scores(
         favours "no drift" when units jumped further than the distance score
         allows. The final pass still uses to_use. Default None: the same
         scores as the final pass.
+    drift_within_max_dist : bool, optional
+        If True, drift-correction candidates must also lie within
+        param["max_dist"] of each other (before correction). Ranking stays on
+        the drift_to_use scores; the cap only stops far-apart look-alikes from
+        driving the drift where consecutive sessions share few units.
+        Default False.
 
     Returns
     -------
@@ -207,6 +214,8 @@ def extract_metric_scores(
             )
             prior_match = 1 - (param["n_expected_matches"] / len(include_these_pairs))
             candidate_pairs = aligned_score > thrs_opt
+            if drift_within_max_dist:
+                candidate_pairs = candidate_pairs & (euclid_dist < param["max_dist"])
 
             drifts, avg_centroid, avg_waveform_per_tp = mf.drift_n_sessions(
                 candidate_pairs,

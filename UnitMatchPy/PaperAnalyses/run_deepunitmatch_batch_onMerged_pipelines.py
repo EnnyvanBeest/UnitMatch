@@ -44,6 +44,11 @@
 # between sessions were corrected wrongly (e.g. AL032/19011111882/2, sessions
 # 3->4). UMPy's counterpart (UMPy_similarityDrift): its total score without
 # the centroid distance (its five waveform metrics, as for UMPy_pairCandidates).
+# With no distance limit at all, sessions that share few units with the next
+# one (e.g. AL031/19011116684/1, where two groups of sessions alternate) get a
+# drift from far-apart look-alikes, which then carries over to every later
+# session; _similarityDrift_maxdist therefore also keeps the drift candidates
+# within max_dist (100 um) before correction, still ranked on similarity alone.
 #
 # Every run also writes candidate_pairs.json (number of candidate pairs: how
 # stringent each selection is).
@@ -80,6 +85,8 @@ UMPY_WEIGHTS_1TO1["centroid_dist"] = 1.0
 # above the pair's similarity crossing) and its final rule (both directions)
 PAIR_PRIOR = dict(candidates="pair", bayes="pair", prior="pairThreshold")
 
+UMPY_NO_DIST = [s for s in base_batch.UMPY_SCORES if s != "centroid_dist"]
+
 CONDITIONS = {
     "DUM_pairCandidates": ("DUM", dict(candidates="pair")),
     "DUM_pairBayes": ("DUM", dict(bayes="pair")),
@@ -88,13 +95,15 @@ CONDITIONS = {
     "DUM_pairCandidates_pairBayes_pairPrior": ("DUM", PAIR_PRIOR),
     "DUM_pairCandidates_pairBayes_pairPrior_bothDirections": ("DUM", dict(PAIR_PRIOR, final_rule="bothDirections")),
     "DUM_similarityDrift": ("DUM", dict(drift_to_use=["similarity"])),
+    "DUM_similarityDrift_maxdist": ("DUM", dict(drift_to_use=["similarity"], drift_within_max_dist=True)),
     "UMPy_pairCandidates": ("UMPy", dict(candidates="pair")),
     "UMPy_pairBayes": ("UMPy", dict(bayes="pair")),
     "UMPy_pairCandidates_pairBayes": ("UMPy", dict(candidates="pair", bayes="pair")),
     "UMPy_weights1to1": ("UMPy", dict(score_weights=UMPY_WEIGHTS_1TO1)),
     "UMPy_pairCandidates_pairBayes_pairPrior": ("UMPy", PAIR_PRIOR),
     "UMPy_pairCandidates_pairBayes_pairPrior_bothDirections": ("UMPy", dict(PAIR_PRIOR, final_rule="bothDirections")),
-    "UMPy_similarityDrift": ("UMPy", dict(drift_to_use=[s for s in base_batch.UMPY_SCORES if s != "centroid_dist"])),
+    "UMPy_similarityDrift": ("UMPy", dict(drift_to_use=UMPY_NO_DIST)),
+    "UMPy_similarityDrift_maxdist": ("UMPy", dict(drift_to_use=UMPY_NO_DIST, drift_within_max_dist=True)),
 }
 
 

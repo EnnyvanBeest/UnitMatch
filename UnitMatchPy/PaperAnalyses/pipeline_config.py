@@ -96,6 +96,10 @@ MODEL_GROUPS = {
     # pairCandidates variants, which also fix the large-jump drift failures
     "pipelines_similarityDrift": ["DeepUnitMatch", "UMPy", "DUM_pairCandidates", "DUM_similarityDrift",
                                   "UMPy_pairCandidates", "UMPy_similarityDrift"],
+    # the same, with the drift candidates kept within max_dist (own group:
+    # the one above is already built)
+    "pipelines_similarityDrift_maxdist": ["DeepUnitMatch", "UMPy", "DUM_similarityDrift_maxdist",
+                                          "UMPy_similarityDrift_maxdist"],
     "pipelines_UMPy": ["DeepUnitMatch", "UMPy",
                   "UMPy_pairCandidates", "UMPy_pairBayes", "UMPy_pairCandidates_pairBayes", "UMPy_weights1to1"],
     "pipelines_UMPy2": ["DeepUnitMatch","UMPy_pairCandidates_pairBayes_pairPrior", "UMPy_pairCandidates_pairBayes_pairPrior_bothDirections"],

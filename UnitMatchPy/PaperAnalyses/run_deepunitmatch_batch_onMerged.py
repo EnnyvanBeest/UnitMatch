@@ -637,7 +637,7 @@ def dnn_similarity_score(sim_matrix):
 
 def run_dum_core(sess, save_dir, model, label="DeepUnitMatch", niter=2, score_weights=None,
                  candidates="location", bayes="location", prior="candidates", final_rule="oneDirection",
-                 drift_to_use=None):
+                 drift_to_use=None, drift_within_max_dist=False):
     """DeepUnitMatch through the shared UMPy pipeline (see DUM_SCORES above).
     score_weights / candidates / bayes / drift_to_use: pipeline variants (see run_umpy_core)."""
     return run_umpy_core(
@@ -653,6 +653,7 @@ def run_dum_core(sess, save_dir, model, label="DeepUnitMatch", niter=2, score_we
         prior=prior,
         final_rule=final_rule,
         drift_to_use=drift_to_use,
+        drift_within_max_dist=drift_within_max_dist,
     )
 
 
@@ -1246,7 +1247,7 @@ def naive_bayes_per_session_pair(scores_to_include, predictors, candidate_pairs,
 @_logged_matching_run(default_label="UMPy", label_index=0)
 def run_umpy_core(sess, save_dir, label="UMPy", to_use=None, model=None, niter=2, score_weights=None,
                   candidates="location", bayes="location", prior="candidates", final_rule="oneDirection",
-                  drift_to_use=None):
+                  drift_to_use=None, drift_within_max_dist=False):
     """
     Run the full UMPy pipeline for one pre-loaded session, given an explicit
     output directory.
@@ -1313,6 +1314,9 @@ def run_umpy_core(sess, save_dir, label="UMPy", to_use=None, model=None, niter=2
         estimated from the DNN similarity alone, without the centroid
         distance; the final pass still uses to_use. Default None = to_use.
         Only with candidates="location".
+    drift_within_max_dist : bool, optional
+        Drift-correction candidates must also lie within max_dist of each
+        other before correction (ov.extract_metric_scores). Default False.
     (candidates/bayes/prior/final_rule/drift_to_use are for the pipeline-variant conditions,
     run_deepunitmatch_batch_onMerged_pipelines.py; the defaults are the
     unified pipeline of DeepUnitMatch/ and UMPy/.)
@@ -1380,8 +1384,8 @@ def run_umpy_core(sess, save_dir, label="UMPy", to_use=None, model=None, niter=2
         raise ValueError(f"unknown prior={prior!r} / final_rule={final_rule!r}")
     if prior == "pairThreshold" and (candidates != "pair" or bayes != "pair"):
         raise ValueError('prior="pairThreshold" needs candidates="pair" and bayes="pair"')
-    if drift_to_use is not None and candidates != "location":
-        raise ValueError('drift_to_use needs candidates="location"')
+    if (drift_to_use is not None or drift_within_max_dist) and candidates != "location":
+        raise ValueError('drift_to_use / drift_within_max_dist need candidates="location"')
     if candidates == "pair" and model is None:
         # UMPy with the per-pair selection: its spatial filter reads the unit
         # positions from the DNN snippets, as for DeepUnitMatch (same positions)
@@ -1450,6 +1454,7 @@ def run_umpy_core(sess, save_dir, label="UMPy", to_use=None, model=None, niter=2
                 to_use=to_use,
                 extra_scores=extra_scores,
                 drift_to_use=drift_to_use,
+                drift_within_max_dist=drift_within_max_dist,
             )
         )
     except Exception as e:
@@ -1467,6 +1472,7 @@ def run_umpy_core(sess, save_dir, label="UMPy", to_use=None, model=None, niter=2
     with open(os.path.join(save_dir, "candidate_pairs.json"), "w") as f:
         json.dump({"candidates": candidates, "bayes": bayes, "prior": prior, "final_rule": final_rule,
                    "drift_to_use": drift_to_use,
+                   "drift_within_max_dist": drift_within_max_dist,
                    "n_candidate_pairs_across_sessions": n_candidates,
                    "n_expected_matches": int(param["n_expected_matches"])}, f, indent=1)
     print(f"  {n_candidates} across-session candidate pairs ({candidates} selection)")
