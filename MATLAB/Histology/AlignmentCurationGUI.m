@@ -1,4 +1,4 @@
-function fig = AlignmentCurationGUI(matFile, allenCCFPath, histoRoot)
+function fig = AlignmentCurationGUI(matFile, allenCCFPath, histoRoot, linkedFiles)
 % ALIGNMENTCURATIONGUI  Standalone interactive GUI to review and correct
 % automated histology-to-ephys alignment stored in *_HistoEphysAlignment_Auto.mat.
 %
@@ -6,6 +6,7 @@ function fig = AlignmentCurationGUI(matFile, allenCCFPath, histoRoot)
 %   AlignmentCurationGUI(matFile)
 %   AlignmentCurationGUI(matFile, allenCCFPath)
 %   AlignmentCurationGUI(matFile, allenCCFPath, histoRoot)
+%   AlignmentCurationGUI(matFile, allenCCFPath, histoRoot, linkedFiles)
 %
 % Inputs:
 %   matFile      - full path to *_HistoEphysAlignment_Auto.mat
@@ -16,6 +17,9 @@ function fig = AlignmentCurationGUI(matFile, allenCCFPath, histoRoot)
 %   histoRoot    - (optional) root folder for per-mouse brainreg output;
 %                  default 'H:\Histology'. Expected structure:
 %                  <histoRoot>/<Mouse>/brainreg_output/downsampled_standard.tiff
+%   linkedFiles  - (optional, chronic probes) cell array of the alignment files of the other days of this
+%                  probe (the copies the curation is propagated to); their passive (MPEP) sessions are
+%                  offered next to those of this day. Acute recordings: leave empty.
 %
 % What the GUI shows:
 %   - Probe depth bar (left): area-coloured patches, draggable white boundary lines; with
@@ -37,6 +41,14 @@ function fig = AlignmentCurationGUI(matFile, allenCCFPath, histoRoot)
 %   Accept & Save        - write updated Depth2Area + ManuallyCurated=true
 %   Flag for Review      - write ManuallyCurated=false + FlaggedForReview=true
 %
+%   Unit responses      - when MPEPData.mat (passive stimuli) of this probe exists under
+%                         <SaveDir>\<Mouse>\<Date>\<Session>\<Probe>, an extra panel on the depth axis shows the evoked
+%                         response of every unit of the selected shank, coloured by the area it gets from the CURRENT
+%                         boundaries (as ReplaceHistologyFile would assign it; it updates while you drag). Dropdowns above
+%                         it: passive session, and the stimulus parameter the conditions are grouped by. Click a unit (in
+%                         that panel, or at its depth in the probe bar) to open a second window with its PSTH per
+%                         condition, trial raster and tuning: does the response change where the border is drawn?
+%
 % Saved variables (appended to matFile on Accept or Flag):
 %   Depth2Area       - updated table
 %   ManuallyCurated  - true (Accept) or false (Flag)
@@ -49,6 +61,7 @@ function fig = AlignmentCurationGUI(matFile, allenCCFPath, histoRoot)
 
 if nargin < 2, allenCCFPath = []; end
 if nargin < 3 || isempty(histoRoot), histoRoot = 'H:\Histology'; end
+if nargin < 4 || isempty(linkedFiles), linkedFiles = {}; end
 
 %% ── Load alignment mat file ──────────────────────────────────────────────────
 raw = load(matFile);
@@ -79,6 +92,9 @@ newFeatures = ~isempty(AlignmentFeatures) && isstruct(AlignmentFeatures{1});
 hasTrack    = ismember('TrackPosUm', D2A.Properties.VariableNames);
 AlignFit    = [];
 if isfield(raw,'AlignmentFit'), AlignFit = raw.AlignmentFit; end
+DepthIsRaw = isfield(raw,'DepthIsRaw') && ~isempty(raw.DepthIsRaw) && logical(raw.DepthIsRaw(1)); % Depth2Area in the units' own site depth (else AdjustedDepth), as GetHistologyOutput
+curJointOffset = NaN; % this day's offset of the joint chronic fit (JointChronicAlignment), to place units of other days
+if isfield(raw,'JointFit') && isstruct(raw.JointFit) && isfield(raw.JointFit,'Offset'), curJointOffset = double(raw.JointFit.Offset); end
 clear raw
 
 % Infer mouse name from path structure:  .../SaveDir/<Mouse>/<Date>/<Probe>/
@@ -132,6 +148,44 @@ hVol = local_loadHistoVol(mouseName, histoRoot);
 useHistology = ~isempty(hVol) && ~isempty(hVol.vol);
 useAtlas     = ~isempty(av);
 
+%% ── Passive (MPEP) recordings of this probe: single-unit responses next to the alignment ─────────────
+saveRoot = ''; dateStr = ''; probeName = '';
+if numel(parts) >= 4
+    saveRoot = strjoin(parts(1:end-3), filesep); dateStr = parts{end-1}; probeName = parts{end};
+end
+mpepSessions = local_findMpepSessions(saveRoot, mouseName, dateStr, probeName);
+% chronic probe: the passive sessions of the other days of the same probe (linkedFiles, from MainHistology), placed on this day's depth axis: with a joint fit, the units' depth minus the difference of the days' joint
+% offsets (the shift MainHistology applies when it propagates the alignment); else as GetHistologyOutput (AdjustedDepth)
+if ~isempty(saveRoot) && ~isempty(mouseName)
+    for fi = 1:numel(linkedFiles)
+        ofp = strsplit(fileparts(linkedFiles{fi}), filesep);
+        if strcmp(ofp{end-1}, dateStr) && strcmp(ofp{end}, probeName), continue; end
+        found = local_findMpepSessions(saveRoot, mouseName, ofp{end-1}, ofp{end});
+        if isempty(found), continue; end
+        sh = 0; note = ' (AdjustedDepth)';
+        try
+            ofile = linkedFiles{fi}; oj = struct();
+            if ismember('JointFit', who('-file', ofile)), oj = load(ofile, 'JointFit'); end
+            if isfield(oj, 'JointFit') && isstruct(oj.JointFit) && isfield(oj.JointFit, 'Offset') && isfinite(curJointOffset)
+                sh = double(oj.JointFit.Offset) - curJointOffset; note = sprintf(' (drift %+.0f µm)', sh);
+            end
+        catch
+        end
+        for si = 1:numel(found)
+            found(si).label = [ofp{end-1} ' ' found(si).label note]; found(si).shift = sh;
+        end
+        mpepSessions = [mpepSessions found]; %#ok<AGROW>
+    end
+end
+hasUnits = ~isempty(mpepSessions);
+uM = []; unitParam = ''; selUnit = NaN; unitVis = []; unitX = []; unitY = [];
+respFig = []; respAx = struct(); respInfo = [];
+if hasUnits
+    disp('AlignmentCurationGUI: loading passive (MPEP) responses...')
+    uM = local_loadMpep(mpepSessions(1).file); uM.shift = mpepSessions(1).shift;
+    unitParam = uM.paramNames{1};
+end
+
 %% ── Mutable state ────────────────────────────────────────────────────────────
 boundaries    = computeBoundaries(D2A);  % per-shank cell array of boundary structs
 boundaries_orig = {};                    % boundary depths at the start of a drag
@@ -140,6 +194,13 @@ lastShift     = 0;    % tracks cumulative slider shift so changes are incrementa
 lastScale     = 1.0;  % tracks cumulative slider scale
 allShanks     = unique(D2A.Shank);
 selectedShank = allShanks(1);   % shank whose track is shown in the brain slices
+if hasUnits
+    % start on the shank with most units of the passive recording (the first shank may have none)
+    if ismember('ShankAbs', D2A.Properties.VariableNames), d2aSh0 = D2A.ShankAbs; else, d2aSh0 = D2A.Shank - 1; end
+    nUnitsPerShank = arrayfun(@(s) sum(uM.shank == d2aSh0(find(D2A.Shank == s, 1))), allShanks);
+    [~, bestSh] = max(nUnitsPerShank);
+    selectedShank = allShanks(bestSh);
+end
 atlasAlpha    = 0.4;            % transparency of atlas colour overlay (0 = off)
 brainZoom     = 0.25;            % 1 = full slice view; <1 = zoomed in around probe
 
@@ -152,7 +213,7 @@ fsAxes = 10; % axes of the probe and features panels
 fsSlice = 11; % axes of the brain panels
 hasFeatures = ~isempty(AlignmentFeatures) && ...
     any(cellfun(@(c) (isnumeric(c) && ~isempty(c)) || isstruct(c), AlignmentFeatures));
-nRightCols  = 2 + hasFeatures;  % coronal + sagittal [+ features]
+nRightCols  = 2 + hasFeatures + hasUnits;  % coronal + sagittal [+ features] [+ unit responses]
 nCols       = 1 + nRightCols;
 
 fig = uifigure('Name', ['Alignment Curation  —  ' matFile], ...
@@ -161,6 +222,7 @@ fig.WindowButtonDownFcn   = @onMouseDown;
 fig.WindowButtonMotionFcn = @onMouseMove;
 fig.WindowButtonUpFcn     = @onMouseUp;
 fig.Pointer               = 'arrow';
+fig.DeleteFcn             = @(~,~) closeResponseWindow();
 
 colWidths = ['0.65x', repmat({'1x'}, 1, nRightCols)];
 outerG = uigridlayout(fig, [2, nCols], ...
@@ -201,7 +263,18 @@ if hasFeatures
     title(axFeat,'Functional features');
     xlabel(axFeat,'Feature'); ylabel(axFeat,'Depth (µm)');
 end
-plotAxes = [{axProbe, axCoronal, axSagittal} repmat({axFeat}, 1, hasFeatures)];
+% ── Unit responses axis (optional): evoked response per unit at its depth, and the two selectors ────
+axUnits = []; ddUnitSess = []; ddUnitParam = [];
+if hasUnits
+    axUnits = uiaxes(axPanel);
+    hold(axUnits,'on');
+    set(axUnits, 'YDir','normal', 'FontSize',fsAxes);
+    ddUnitSess = uidropdown(axPanel, 'Items',{mpepSessions.label}, 'ItemsData',1:numel(mpepSessions), 'Value',1, ...
+        'ValueChangedFcn',@onUnitSessChanged, 'FontSize',9, 'Tooltip','Passive session shown');
+    ddUnitParam = uidropdown(axPanel, 'Items',uM.paramNames, 'Value',unitParam, ...
+        'ValueChangedFcn',@onUnitParamChanged, 'FontSize',9, 'Tooltip','Conditions grouped by this stimulus parameter');
+end
+plotAxes = [{axProbe, axCoronal, axSagittal} repmat({axFeat}, 1, hasFeatures) repmat({axUnits}, 1, hasUnits)];
 colWeights = [0.65 ones(1, nRightCols)];
 axPanel.SizeChangedFcn = @(~,~) layoutAxes();
 layoutAxes();
@@ -236,7 +309,7 @@ slScale.Layout.Row = [1 2]; slScale.Layout.Column = 4;
 lblShank = uilabel(ctrlG, 'Text','Shank:', 'HorizontalAlignment','right', 'FontWeight','bold');
 lblShank.Layout.Row = [1 2]; lblShank.Layout.Column = 5;
 shankItems = arrayfun(@(s) sprintf('S%d',s), allShanks, 'UniformOutput',false);
-ddShank = uidropdown(ctrlG, 'Items',shankItems, 'Value',shankItems{1}, ...
+ddShank = uidropdown(ctrlG, 'Items',shankItems, 'Value',sprintf('S%d',selectedShank), ...
     'ValueChangedFcn',@onShankChanged, 'Enable', matlab.lang.OnOffSwitchState(numel(allShanks)>1));
 ddShank.Layout.Row = 1; ddShank.Layout.Column = 6;
 % Shift/scale only the selected shank (e.g. a shank whose histology track is off)
@@ -322,6 +395,7 @@ ddStart.Layout.Row = 2; ddStart.Layout.Column = 11;
 
 %% ── Initial draw ─────────────────────────────────────────────────────────────
 drawAll();
+fig.UserData = struct('selectUnit', @selectUnit); % lets a script select a unit (tests)
 
 %% ════════════════════════════════════════════════════════════════════════════
 %  NESTED FUNCTIONS
@@ -331,14 +405,19 @@ drawAll();
     function layoutAxes()
         pp = getpixelposition(axPanel);
         W = pp(3); H = pp(4);
-        mLeft = 60; mRight = 12; mBottom = 120; mTop = 28; % room for tick labels, (rotated) x labels, titles
+        mLeft = 60; mRight = 12; mBottom = 120; mTop = 28 + 30*hasUnits; % room for tick labels, (rotated) x labels, titles (and the unit selectors)
         colW = W * colWeights / sum(colWeights);
         x0 = [0 cumsum(colW(1:end-1))];
         for ai = 1:numel(plotAxes)
             mR = mRight;
-            if hasFeatures && ai == numel(plotAxes), mR = 90; end % boundary names right of the features
+            if hasFeatures && ai == 4, mR = 90; end % boundary names right of the features
             plotAxes{ai}.PositionConstraint = 'innerposition';
             plotAxes{ai}.InnerPosition = [x0(ai) + mLeft, mBottom, max(colW(ai) - mLeft - mR, 20), max(H - mBottom - mTop, 20)];
+        end
+        if hasUnits
+            ipU = axUnits.InnerPosition;
+            ddUnitSess.Position  = [ipU(1), H - 26, max(ipU(3)*0.55 - 2, 40), 22];
+            ddUnitParam.Position = [ipU(1) + ipU(3)*0.55 + 2, H - 26, max(ipU(3)*0.45 - 2, 40), 22];
         end
     end
 
@@ -347,6 +426,7 @@ drawAll();
         drawProbeBar();
         drawSlices();
         if hasFeatures, drawFeatures(); end
+        if hasUnits, drawUnits(); updateResponse(); end
     end
 
     % ── Probe depth bar ───────────────────────────────────────────────────────
@@ -930,6 +1010,219 @@ drawAll();
         title(axFeat, sprintf('Features  (S%d)', selectedShank));
     end
 
+    %% ── Single-unit responses to the passive (MPEP) stimuli ──────────────────
+
+    % Shank number of each Depth2Area row, as clusinfo.Shank (as GetHistologyOutput)
+    function s = d2aShankNumber()
+        if ismember('ShankAbs', D2A.Properties.VariableNames), s = D2A.ShankAbs; else, s = D2A.Shank - 1; end
+    end
+
+    % Depth of the units on the Depth2Area depth axis (as GetHistologyOutput)
+    function d = unitDepth()
+        if DepthIsRaw || all(isnan(uM.adjDepth))
+            d = uM.depth - uM.shift;     % shift: drift of another day of a chronic probe relative to this one (0 on this day)
+        else
+            d = uM.adjDepth; d(isnan(d)) = uM.depth(isnan(d));
+        end
+    end
+
+    % The area each unit gets from the current alignment: the nearest non-grey point of Depth2Area on its own
+    % shank (+1000 um per shank away), exactly as GetHistologyOutput assigns it, so what is shown is what
+    % ReplaceHistologyFile will write
+    function [areas, cols, dist] = unitAreas()
+        rgb = cell2mat(cellfun(@hex2rgbSafe, D2A.Color(:), 'UniformOutput', false));
+        grey = std(rgb, 0, 2) < 0.05;
+        allD = abs(unitDepth() - D2A.Depth(:)') + abs(uM.shank - d2aShankNumber()') * 1000;
+        allD(:, grey) = Inf;
+        [dist, ix] = min(allD, [], 2);
+        areas = lower(D2A.Area(ix));
+        cols = rgb(ix, :);
+        % units far above the brain (> 300 um higher than the shallowest brain point of their shank): root, as
+        % GetHistologyOutput
+        sd = nan(uM.nUnits, 1); d2s = d2aShankNumber(); ud = unitDepth();
+        for sh = unique(uM.shank(:))'
+            rows = d2s(:) == sh & ~grey;
+            if ~any(rows), rows = ~grey; end
+            sd(uM.shank == sh) = max(D2A.Depth(rows));
+        end
+        above = ud(:) > sd + 300;
+        areas(above) = {'root'};
+        cols(above, :) = 1;
+    end
+
+    % Trials -> group index for the chosen stimulus parameter, and the group labels
+    function [g, labels] = unitGroups()
+        row = find(strcmp(uM.paramNames, unitParam), 1);
+        [vals, firstTr, g] = unique(uM.paramVals(row, :)');
+        if row == 1
+            labels = strtrim(cellstr(uM.condNames(firstTr)));
+        else
+            labels = arrayfun(@(v) num2str(v, '%g'), vals, 'UniformOutput', false);
+        end
+    end
+
+    function drawUnits()
+        delete(allchild(axUnits)); hold(axUnits,'on');
+        [g, ~] = unitGroups();
+        Gm = nan(uM.nUnits, max(g));
+        for k = 1:max(g), Gm(:, k) = mean(uM.delta(:, g == k), 2, 'omitnan'); end
+        [~, ix] = max(abs(Gm), [], 2);
+        ev = Gm(sub2ind(size(Gm), (1:uM.nUnits)', ix)); % evoked response of the condition group with the largest change (Hz, signed)
+        [~, uCol] = unitAreas();
+        uD = unitDepth();
+        si = find(allShanks == selectedShank, 1);
+        shNum = d2aShankNumber(); shNum = shNum(find(D2A.Shank == selectedShank, 1));
+        vis = find(uM.shank == shNum & isfinite(ev) & isfinite(uD));
+        unitVis = vis; unitX = ev; unitY = uD;
+        axUnits.YLim = axProbe.YLim;
+        xr = [min([0; ev(vis)]) max([0; ev(vis)])];
+        if diff(xr) < 1, xr = xr + [-0.5 0.5]; end
+        xr = xr + 0.06 * diff(xr) * [-1 1];
+        axUnits.XLim = xr;
+        plot(axUnits, [0 0], axUnits.YLim, ':', 'Color',[0.5 0.5 0.5], 'HitTest','off', 'PickableParts','none');
+        % boundaries of the selected shank (they move while you drag)
+        bnd_u = boundaries{si};
+        for bi = 1:numel(bnd_u.depths)
+            plot(axUnits, xr, [bnd_u.depths(bi) bnd_u.depths(bi)], '-', 'Color','k', 'LineWidth',4, 'HitTest','off', 'PickableParts','none');
+            plot(axUnits, xr, [bnd_u.depths(bi) bnd_u.depths(bi)], 'c-', 'LineWidth',1.5, 'HitTest','off', 'PickableParts','none');
+        end
+        if ~isempty(vis)
+            scatter(axUnits, ev(vis), uD(vis), 26, uCol(vis,:), 'filled', 'MarkerEdgeColor',[0.25 0.25 0.25], ...
+                'LineWidth',0.5, 'HitTest','off', 'PickableParts','none');
+        end
+        if ~isnan(selUnit) && any(vis == selUnit)
+            plot(axUnits, ev(selUnit), uD(selUnit), 'o', 'MarkerSize',12, 'MarkerEdgeColor','r', 'LineWidth',1.8, ...
+                'HitTest','off', 'PickableParts','none');
+        end
+        xlabel(axUnits, 'Evoked response (Hz)'); ylabel(axUnits, 'Depth on probe (µm)');
+        title(axUnits, sprintf('Unit responses  (S%d, %d units)  —  click a unit', selectedShank, numel(vis)));
+    end
+
+    % Click in the unit panel: select the nearest unit (distances relative to the axes ranges)
+    function handled = tryPickUnit()
+        handled = false;
+        if ~hasUnits, return; end
+        [cx, cy, inside] = figPtToAx(axUnits);
+        if ~inside, return; end
+        handled = true;
+        if isempty(unitVis), return; end
+        xl = axUnits.XLim; yl = axUnits.YLim;
+        dd = ((unitX(unitVis) - cx) / diff(xl)).^2 + ((unitY(unitVis) - cy) / diff(yl)).^2;
+        [m, k] = min(dd);
+        if sqrt(m) < 0.08, selectUnit(unitVis(k)); end
+    end
+
+    % Click in the probe bar (away from a boundary): the unit of the selected shank nearest in depth
+    function pickUnitAtDepth(cy)
+        if ~hasUnits || isempty(unitVis), return; end
+        [m, k] = min(abs(unitY(unitVis) - cy));
+        if m < diff(axProbe.YLim) * 0.03, selectUnit(unitVis(k)); end
+    end
+
+    function selectUnit(k)
+        selUnit = k;
+        ensureResponseWindow();
+        drawUnits();
+        updateResponse();
+    end
+
+    function ensureResponseWindow()
+        if ~isempty(respFig) && isvalid(respFig), return; end
+        fp = fig.Position;
+        respFig = uifigure('Name','Unit responses (passive stimuli)', 'Position',[min(fp(1) + fp(3) - 700, 1000) 60 700 780]);
+        gl = uigridlayout(respFig, [3 2], 'RowHeight',{44,'1x','1x'}, 'ColumnWidth',{'1x','1x'}, 'Padding',[6 6 6 6]);
+        respInfo = uilabel(gl, 'Text','', 'FontSize',12, 'FontWeight','bold', 'WordWrap','on');
+        respInfo.Layout.Row = 1; respInfo.Layout.Column = [1 2];
+        respAx.psth = uiaxes(gl);   respAx.psth.Layout.Row = 2;   respAx.psth.Layout.Column = [1 2];
+        respAx.trials = uiaxes(gl); respAx.trials.Layout.Row = 3; respAx.trials.Layout.Column = 1;
+        respAx.tune = uiaxes(gl);   respAx.tune.Layout.Row = 3;   respAx.tune.Layout.Column = 2;
+    end
+
+    function closeResponseWindow()
+        if ~isempty(respFig) && isvalid(respFig), delete(respFig); end
+    end
+
+    function updateResponse()
+        if isnan(selUnit) || isempty(respFig) || ~isvalid(respFig), return; end
+        k = selUnit;
+        [g, labels] = unitGroups();
+        G = max(g);
+        [uArea, ~, uDist] = unitAreas();
+        tt = uM.t;
+        X = double(reshape(uM.sps(k, :, :), size(uM.sps, 2), size(uM.sps, 3)));   % trials x time
+        Xs = movmean(X, max(1, round(0.05 / uM.dt)), 2, 'omitnan');                % 50 ms smoothing
+        cols = parula(max(G, 2) + 1); cols = cols(1:G, :);
+        if G == 1, cols = [0 0 0]; end
+        respInfo.Text = sprintf('Unit %d   |   shank %d   |   depth %.0f µm   |   area now: %s (%.0f µm from the aligned point)   |   evoked %.1f Hz', ...
+            uM.uid(k), uM.shank(k), unitDepth_k(k), uArea{k}, uDist(k), unitX(k));
+
+        ax = respAx.psth; delete(allchild(ax)); hold(ax,'on'); % cla would keep the HandleVisibility-off patches and lines
+        for gi = 1:G
+            Xg = Xs(g == gi, :);
+            mu = mean(Xg, 1, 'omitnan'); se = std(Xg, 0, 1, 'omitnan') / sqrt(size(Xg, 1));
+            fill(ax, [tt fliplr(tt)], [mu - se fliplr(mu + se)], cols(gi,:), 'FaceAlpha',0.2, 'EdgeColor','none', 'HandleVisibility','off');
+            plot(ax, tt, mu, 'Color',cols(gi,:), 'LineWidth',1.3, 'DisplayName',labels{gi});
+        end
+        xline(ax, 0, 'k:', 'HandleVisibility','off'); xline(ax, max(uM.dur), 'k:', 'HandleVisibility','off');
+        xlabel(ax, 'Time from stimulus onset (s)'); ylabel(ax, 'Rate (spikes/s)'); xlim(ax, [tt(1) tt(end)]);
+        title(ax, sprintf('PSTH per %s (mean ± SEM over trials, 50 ms smoothing)', unitParam), 'FontSize',10);
+        if G <= 12, legend(ax, 'show', 'Location','northeastoutside', 'FontSize',8, 'Interpreter','none'); else, legend(ax, 'off'); end
+
+        ax = respAx.trials; delete(allchild(ax)); hold(ax,'on');
+        [gs, ord] = sort(g);
+        imagesc(ax, tt, 1:numel(ord), Xs(ord, :));
+        colormap(ax, flipud(gray)); ax.YDir = 'normal'; axis(ax, 'tight');
+        edges = find(diff(gs) > 0) + 0.5;
+        for e = edges(:)', yline(ax, e, 'r-', 'HandleVisibility','off'); end
+        xline(ax, 0, 'r:', 'HandleVisibility','off');
+        centres = arrayfun(@(gi) mean(find(gs == gi)), 1:G);
+        if G <= 12, set(ax, 'YTick',centres, 'YTickLabel',cellfun(@(s) s(1:min(end,16)), labels, 'UniformOutput',false), 'TickLabelInterpreter','none'); end
+        xlabel(ax, 'Time (s)'); title(ax, 'Trials, sorted by condition', 'FontSize',10);
+
+        ax = respAx.tune; delete(allchild(ax)); hold(ax,'on');
+        sm = uM.stim(k, :)';
+        mu = arrayfun(@(gi) mean(sm(g == gi), 'omitnan'), 1:G);
+        se = arrayfun(@(gi) std(sm(g == gi), 'omitnan') / sqrt(sum(g == gi)), 1:G);
+        errorbar(ax, 1:G, mu, se, 'ko-', 'LineWidth',1.2, 'MarkerFaceColor','k');
+        yline(ax, mean(uM.base(k, :), 'omitnan'), 'b--', 'baseline');
+        set(ax, 'XTick',1:G, 'XTickLabel',labels, 'XTickLabelRotation',45, 'TickLabelInterpreter','none');
+        xlim(ax, [0.5 G + 0.5]); ylabel(ax, 'Rate in stimulus window (spikes/s)');
+        title(ax, 'Tuning', 'FontSize',10);
+    end
+
+    function d = unitDepth_k(k)
+        ud = unitDepth(); d = ud(k);
+    end
+
+    function onUnitSessChanged(~,~)
+        pd = uiprogressdlg(fig, 'Title','Loading passive data', 'Message','Reading MPEPData.mat...', 'Indeterminate','on');
+        cleanup_ = onCleanup(@() close(pd));
+        uM = local_loadMpep(mpepSessions(ddUnitSess.Value).file); uM.shift = mpepSessions(ddUnitSess.Value).shift;
+        unitParam = uM.paramNames{1};
+        ddUnitParam.Items = uM.paramNames; ddUnitParam.Value = unitParam;
+        selUnit = NaN;
+        drawUnits();
+        updateResponse();
+    end
+
+    function onUnitParamChanged(~,~)
+        unitParam = ddUnitParam.Value;
+        drawUnits();
+        updateResponse();
+    end
+
+    % Figure pixel position -> data coordinates of any axes (cf. figPtToAxProbe)
+    function [cx, cy, inside] = figPtToAx(ax)
+        pp = getpixelposition(axPanel, true);
+        ip = ax.InnerPosition;
+        figPx = fig.CurrentPoint;
+        px = figPx(1) - (pp(1) + ip(1));
+        py = figPx(2) - (pp(2) + ip(2));
+        cx = ax.XLim(1) + px / ip(3) * diff(ax.XLim);
+        cy = ax.YLim(1) + py / ip(4) * diff(ax.YLim);
+        inside = (px >= 0) && (px <= ip(3)) && (py >= 0) && (py <= ip(4));
+    end
+
     %% ── Mouse drag callbacks ─────────────────────────────────────────────────
 
     % Convert figure pixel coordinates to axProbe data coordinates.
@@ -953,6 +1246,7 @@ drawAll();
     end
 
     function onMouseDown(~,~)
+        if hasUnits && tryPickUnit(), return; end % click in the unit-response panel
         [cx, cy, inside] = figPtToAxProbe();
         if ~inside, return; end
 
@@ -978,6 +1272,8 @@ drawAll();
             dragState.origDepth   = bnd.depths(bi);
             boundaries_orig       = cellfun(@(b) b.depths, boundaries, 'UniformOutput', false);
             fig.Pointer           = 'crosshair';
+        elseif hasUnits
+            pickUnitAtDepth(cy); % not on a boundary: pick the unit at this depth
         end
     end
 
@@ -1542,6 +1838,99 @@ end  % end of main function
 %% ════════════════════════════════════════════════════════════════════════════
 %  LOCAL (non-nested) helpers  — no access to GUI state
 %% ════════════════════════════════════════════════════════════════════════════
+
+function S = local_findMpepSessions(saveRoot, mouse, dateStr, probe)
+% MPEPData.mat files of this probe: <saveRoot>\<mouse>\<date>\<session>\<probe>\MPEPData.mat (one per passive session)
+S = struct('file', {}, 'label', {}, 'shift', {}); % shift: um, set by the caller for other days
+if isempty(saveRoot) || isempty(mouse) || isempty(dateStr), return; end
+files = dir(fullfile(saveRoot, mouse, dateStr, '*', probe, 'MPEPData.mat'));
+for i = 1:numel(files)
+    sp = strsplit(files(i).folder, filesep);
+    lbl = sp{end-1}; % session folder
+    try
+        P = load(fullfile(files(i).folder, files(i).name), 'Protocol');
+        if isfield(P.Protocol, 'xfile'), lbl = sprintf('%s: %s', lbl, regexprep(char(P.Protocol.xfile), '\.x$', '')); end
+    catch
+    end
+    S(end+1) = struct('file', fullfile(files(i).folder, files(i).name), 'label', lbl, 'shift', 0); %#ok<AGROW>
+end
+end
+
+function M = local_loadMpep(file)
+% Units, spikes per second (unit x trial x time) and the condition structure of one MPEPData.mat
+S = load(file, 'MpepInfo', 'TrialInfo', 'Protocol', 'clusinfo');
+mi = S.MpepInfo; ci = S.clusinfo; pr = S.Protocol;
+n = height(mi);
+M.file = file;
+M.uid = double(mi.UniqueID(:));
+M.depth = double(mi.depth(:)); M.shank = double(mi.Shank(:)); M.adjDepth = nan(n, 1);
+% the cluster table of the same recording: Shank and AdjustedDepth as GetHistologyOutput uses them
+if isfield(ci, 'UniqueID')
+    if isfield(ci, 'RecSesID') && ismember('RecSes', mi.Properties.VariableNames)
+        [tf, loc] = ismember([M.uid double(mi.RecSes(:))], [double(ci.UniqueID(:)) double(ci.RecSesID(:))], 'rows');
+    else
+        [tf, loc] = ismember(M.uid, double(ci.UniqueID(:)));
+    end
+    if any(tf)
+        d = double(ci.depth(:)); M.depth(tf) = d(loc(tf));
+        sh = double(ci.Shank(:)); M.shank(tf) = sh(loc(tf));
+        if isfield(ci, 'AdjustedDepth'), ad = double(ci.AdjustedDepth(:)); M.adjDepth(tf) = ad(loc(tf)); end
+    end
+end
+M.sps = single(mi.SpikesPerSec);
+M.nUnits = n;
+nTr = size(M.sps, 2); nT = size(M.sps, 3);
+cond = double(S.TrialInfo.CondIndx(:));
+names = pr.parnames(:);
+if isstring(names), names = cellstr(names); end
+durRow = find(strcmp(names, 'dur'), 1);
+if isempty(durRow), M.dur = ones(nTr, 1); else, M.dur = pr.pars(durRow, cond)' / 10; end % s
+% time axis as Generalmpep_Analysis.m: 0.2 s before and after the longest stimulus
+M.dt = (0.2 + max(M.dur) + 0.2) / nT;
+M.t = -0.2 + (0:nT-1) * M.dt;
+% conditions and the stimulus parameters that vary between them
+M.condNames = local_condStrings(S.TrialInfo.CondNames, max(cond));
+M.paramNames = {'Condition'}; M.paramVals = cond';
+skip = {'dur', 'Outputtype', 'TriggerType'};
+for r = 1:numel(names)
+    if ismember(names{r}, skip), continue; end
+    v = pr.pars(r, cond);
+    if numel(unique(v)) > 1
+        M.paramNames{end+1} = names{r}; M.paramVals(end+1, :) = v; %#ok<AGROW>
+    end
+end
+% baseline (before onset) and stimulus-window (50 ms after onset to the end) rate per unit and trial
+M.base = mean(M.sps(:, :, M.t < 0), 3, 'omitnan');
+M.stim = nan(n, nTr);
+for d = unique(M.dur)'
+    sel = M.dur == d;
+    M.stim(:, sel) = mean(M.sps(:, sel, M.t >= 0.05 & M.t <= d), 3, 'omitnan');
+end
+M.delta = double(M.stim - M.base);
+M.base = double(M.base); M.stim = double(M.stim);
+end
+
+function s = local_condStrings(cn, nCond)
+% Condition names as a string column, whatever the stored type (cellstr, nested cells, char matrix, numbers).
+try
+    if iscell(cn)
+        s = strings(numel(cn), 1);
+        for k = 1:numel(cn)
+            v = cn{k};
+            while iscell(v) && ~isempty(v), v = v{1}; end
+            if ischar(v) || (isstring(v) && isscalar(v)), s(k) = string(v);
+            elseif isnumeric(v) && ~isempty(v), s(k) = string(mat2str(v(:)'));
+            else, s(k) = "cond " + k; end
+        end
+    elseif ischar(cn), s = string(cellstr(cn));
+    else, s = string(cn(:));
+    end
+catch
+    s = "cond " + (1:nCond)';
+end
+s = s(:);
+if numel(s) < nCond, s(end+1:nCond) = "cond " + (numel(s)+1:nCond)'; end
+end
 
 function hVol = local_loadHistoVol(mouse, histoRoot)
 % Load brainreg downsampled_standard.tiff for this mouse.

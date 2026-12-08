@@ -490,7 +490,7 @@ else
             end
 
             before = load(canonPath, 'CurationDate');
-            guiFig = AlignmentCurationGUI(canonPath, fullfile(GithubDir,'allenCCF'), HistoFolder);
+            guiFig = AlignmentCurationGUI(canonPath, fullfile(GithubDir,'allenCCF'), HistoFolder, linked);
             waitfor(guiFig)  % block until GUI is closed before opening the next
             after = load(canonPath, 'CurationDate');
             saved = ~isequal(getfield_or(before,'CurationDate',''), getfield_or(after,'CurationDate',''));

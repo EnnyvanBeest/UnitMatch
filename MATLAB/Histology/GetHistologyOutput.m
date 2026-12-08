@@ -314,6 +314,24 @@ if exist('clusinfo','var') & ~isempty(Depth2Area)
     clusinfo.Color = cell2mat(arrayfun(@(X) hex2rgb(Depth2Area.Color{X}), DistIdx, 'Uni', 0));
     clusinfo.Coordinates = Depth2Area.Coordinates(DistIdx, :);
 
+    % Units far above the brain surface (more than AboveBrainTol um higher than the shallowest brain point of
+    % their shank) are most likely noise: root instead of the most superficial area
+    AboveBrainTol = 300; % um
+    SurfaceDepth = nan(numel(clusinfo.Area), 1);
+    for sh = unique(clusinfo.Shank(:))'
+        rows = D2AShank == sh & ~grayMask;
+        if ~any(rows), rows = ~grayMask; end % shank without alignment: as the area assignment, the nearest one
+        SurfaceDepth(clusinfo.Shank == sh) = max(Depth2Area.Depth(rows));
+    end
+    AboveBrain = UnitDepth(:) > SurfaceDepth + AboveBrainTol;
+    if any(AboveBrain)
+        clusinfo.Area(AboveBrain) = {'root'};
+        clusinfo.Color(AboveBrain, :) = repmat(hex2rgb('FFFFFF'), nnz(AboveBrain), 1);
+        clusinfo.Coordinates(AboveBrain, :) = NaN;
+        fprintf('%s %s %s: %d unit(s) more than %d um above the brain surface set to root\n', ...
+            MiceOpt{midx}, thisdate, thisprobe, nnz(AboveBrain), AboveBrainTol);
+    end
+
 
 
     %% I only care about certain levels of histology - not layer specificity at this point
