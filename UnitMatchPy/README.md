@@ -126,4 +126,35 @@ It should take just a few minutes to run on a standard PC.
 If you want to train / fine-tune a model on your own data, see:
 - `Demo Notebooks/DUM_training.ipynb`
 
+## MatchTable columns (Python)
+
+The output folder contains `MatchTable.csv` (load it with `load_output`). It has one row per pair of units (unit 1 vs unit 2), so all n x n pairs are included. Note that the column names differ from the MATLAB version.
+
+| Column | Meaning |
+|---|---|
+| `ID1`, `ID2` | Original cluster ID of unit 1 / unit 2, as you supplied it in `clus_info["original_ids"]` (for Kilosort/Phy output: the Kilosort cluster ID, not a row index) |
+| `RecSes 1`, `RecSes 2` | Recording session of unit 1 / unit 2, counting from 1 |
+| `Matches` | 1 if `UM Probabilities` is above `param["match_threshold"]` (default 0.5), else 0 |
+| `Matches Currated` | Only present if you curated matches in the GUI: 1 if the pair was manually accepted |
+| `UM Probabilities` | Probability (0-1) that the two units are the same neuron |
+| `TotalScore` | Sum of the similarity scores used by the model |
+| similarity scores | One column per score used in the model (e.g. `amp_score`, `centroid_dist`, `centroid_overlord_score`, `waveform_score`, `trajectory_score`) |
+| functional scores | Per-pair functional scores, if you computed them |
+| `UID 1`, `UID 2` | Group ID of unit 1 / unit 2, "intermediate" case. Units with the same ID are considered the same neuron. |
+| `UID Cons 1`, `UID Cons 2` | Conservative grouping: a unit is only added to a group if it matches every unit in the group |
+| `UID Lib 1`, `UID Lib 2` | Liberal grouping: a unit is added if it matches any unit in the group |
+| `UID orig 1`, `UID orig 2` | Index of the unit before grouping |
+
+The `UID` columns are only present if unique IDs were assigned (`assign_unique_id`). A group ID is the lowest unit index (row position across all sessions) in the group, so it is not a Kilosort ID.
+
+Cluster IDs are only unique within a recording session. Identify a unit by `ID` together with `RecSes`, not by `ID` alone.
+
+To get the matched pairs across sessions:
+
+```python
+df = pd.read_csv("MatchTable.csv")
+matches = df[(df["Matches"] == 1) & (df["RecSes 1"] != df["RecSes 2"])]
+# or, for the grouping: df[df["UID 1"] == df["UID 2"]]
+```
+
 Important note: DeepUnitMatch current trained model is for Npix 2.0 4-shank only. You will need to train a new model with your own data if you have any other type of probe. (For example, Mouse2 from the figshare data is a Npix 1 dataset, you'll notice the trained model won't give good results on this mouse for that reason.)

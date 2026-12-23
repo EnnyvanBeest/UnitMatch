@@ -48,6 +48,23 @@ UnitMatch has two main outputs:
 1. A matching table. This contains for every included pair of units each of the similarity scores, the probability of being a match, and some extra information (e.g. functional scores, if using our functional score validation analysis).
 2. A UniqueIDConversion, which is a struct containing the original cluster identities (as was defined in clusinfo.cluster_id), the 'UniqueID' which - if using the 'AssignUniqueID' function - gives matching clusters across recording days the same UniqueID. Useful for later analysis! It contains extra information that might be useful, such as whether it was considered a 'good unit', and what recording session it was found in.
 
+#### MatchTable columns (MATLAB)
+`MatchTable` has one row per pair of units (unit 1 vs unit 2), so all n x n pairs are included. `reshape(MatchTable.MatchProb, nclus, nclus)` gives you the probability matrix back.
+
+| Column | Meaning |
+|---|---|
+| `ID1`, `ID2` | Original cluster ID of unit 1 / unit 2, i.e. `clusinfo.cluster_id` (for Kilosort/Phy output: the Kilosort cluster ID, not a row index) |
+| `RecSes1`, `RecSes2` | Recording session (`clusinfo.RecSesID`) of unit 1 / unit 2 |
+| `UID1`, `UID2` | UnitMatch unique ID of unit 1 / unit 2 (see `AssignUniqueIDAlgorithm.m`). Units with the same UID are considered the same neuron. `UID1Conservative`/`UID2Conservative` and `UID1Liberal`/`UID2Liberal` are the stricter and looser variants of the grouping. |
+| `MatchProb` | Probability (0-1) that the two units are the same neuron, from the naive Bayes model |
+| `TotalScore` | Sum of the similarity scores used by the model |
+| `EucledianDistance` | Distance between the locations of the two units (spelled this way in the code) |
+| remaining columns | The individual similarity scores that went into the model (`UMparam.Scores2Include`), plus, if the modules were run, functional scores (e.g. `FingerprintCor`, `ACGCorr`, `ISICorr`) and manual curation columns |
+
+**Important:** cluster IDs are only unique within a recording session. Identify a unit by the combination of `ID` and `RecSes`, not by `ID` alone.
+
+**Which threshold?** The default is `UMparam.ProbabilityThreshold = 0.5` (see `DefaultParametersUnitMatch.m`). Setting `UMparam.UseDatadrivenProbThrs = 1` picks a threshold from the data instead. Unique IDs are assigned to pairs with `MatchProb` above the threshold in both cross-validation directions. If you simply want the matched neurons, use `UID1 == UID2` (this applies the threshold and also resolves conflicts, so a unit cannot be matched to several units in the same session). If you build your own selection from `MatchProb > 0.5`, add `RecSes1 ~= RecSes2` for across-session pairs. For UnitMatchPy, see the [UnitMatchPy README](UnitMatchPy/README.md#matchtable-columns-python), which has slightly different column names.
+
 ### Modules
 After the initial UnitMatch algorithm, you can use different 'Modules' to check and validate UnitMatch' output. Each module can be used simply by entering the path to the UnitMatch output. N.B. for some of the modules you need functional data in the format of (Py)Kilosort output or need to have used Bombcell.
 1. AssignUniqueID (see Output.2)
